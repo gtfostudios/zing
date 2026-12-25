@@ -4,7 +4,7 @@
 [![Rust](https://img.shields.io/badge/Rust-zero%20dependencies-orange.svg)](#building-from-source)
 [![Version](https://img.shields.io/badge/version-0.1.0-brightgreen.svg)](CHANGELOG.md)
 
-A fast, lightweight accelerator built to work alongside Antigravity — cutting wasted time and token spend with smart local shortcuts that really should have been built in from the start.
+A fast, lightweight accelerator built to work alongside Antigravity — adding the local code-intelligence, parallel check folding, and static-audit shortcuts that cut wasted time and token spend before prompts ever hit the LLM.
 
 One standalone Rust binary (~1.1 MB, zero external crates), 19 audited agent skills, and native Antigravity plugin awareness.
 

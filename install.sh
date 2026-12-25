@@ -73,5 +73,9 @@ if [[ "$INSTALL_SKILLS" -eq 1 ]]; then
 fi
 
 echo "==> Verify: $BIN_DIR/zing --version && $BIN_DIR/zing plugins \"$WORKSPACE\""
+if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
+  echo "==> Note: $BIN_DIR is not on your PATH yet. Add this to your shell profile (~/.bashrc or ~/.zshrc):"
+  echo "    export PATH=\"$BIN_DIR:\$PATH\""
+fi
 echo "==> Checking fast companion CLIs on this machine:"
 "$BIN_DIR/zing" env-audit "$WORKSPACE" | grep -E '^(3\.|   (Missing|Install|Build/Linters))' || true
