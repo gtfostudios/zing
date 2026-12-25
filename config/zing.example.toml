@@ -1,0 +1,16 @@
+# Repo-local `.zing.toml` (or user-global `~/.config/zing/config.toml`)
+#
+# All fields are optional. Place `.zing.toml` in a repository root to wire
+# project-specific route probes or extra skill catalogs without modifying `zing`.
+
+# Optional static route / framework security check run by `zing sec-audit`
+# probe_cmd = "my-framework probe --static"
+
+# Optional unauthenticated guest auth-leak check run by `zing sec-audit --guest-probe`
+# guest_probe_cmd = "my-framework probe --all --role guest"
+
+# Extra local directories scanned by `zing env-audit` when recommending skills
+# skills_catalog = ["~/my-org-skills"]
+
+# Custom private-term blocklist file for `zing skill-audit --public`
+# blocklist_file = "~/.config/zing/public-blocklist.txt"

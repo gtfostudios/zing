@@ -1,0 +1,27 @@
+[package]
+name = "zing"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust CLI & Antigravity plugin-aware toolkit for AI agent token efficiency: symbol maps, cross-repo impact, signature diffs, parallel checks, and static audits"
+license = "MIT"
+repository = "https://github.com/gtfostudios/zing"
+publish = false
+
+[[bin]]
+name = "zing"
+path = "src/main.rs"
+
+[features]
+default = ["core", "audit", "php", "flutter"]
+core = []
+audit = []
+php = []
+flutter = []
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true

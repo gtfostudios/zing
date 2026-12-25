@@ -1,0 +1,11 @@
+# Copy to `~/.config/zing/public-blocklist.txt` (or pass `--blocklist <file>`).
+# One case-insensitive private identifier per line (`#` starts a comment).
+#
+# `zing skill-audit --public` always blocks universal leaks (RFC 1918 LAN IPs,
+# `/var/www/`, `~/.ssh/`, PEM private keys) plus every term listed here.
+#
+# Examples:
+# my-username
+# my-internal-hostname
+# my-company-private-app
+# internal.corp.local

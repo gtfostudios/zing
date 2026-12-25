@@ -1,0 +1,244 @@
+#[cfg(feature = "audit")]
+mod config;
+mod plugins;
+
+#[cfg(feature = "core")]
+mod check;
+#[cfg(feature = "core")]
+mod diff_context;
+#[cfg(feature = "core")]
+mod impact;
+#[cfg(feature = "core")]
+mod map;
+#[cfg(feature = "core")]
+mod snap;
+
+#[cfg(feature = "audit")]
+mod code_audit;
+#[cfg(feature = "audit")]
+mod env_audit;
+#[cfg(feature = "audit")]
+mod sec_audit;
+#[cfg(feature = "audit")]
+mod skill_audit;
+#[cfg(feature = "audit")]
+mod sql_lint;
+#[cfg(feature = "audit")]
+mod trace_digest;
+
+#[cfg(feature = "php")]
+mod php_registry;
+
+#[cfg(feature = "flutter")]
+mod flutter_audit;
+
+use std::env;
+use std::process::ExitCode;
+
+fn print_usage() {
+    eprintln!(
+        "\
+zing {} — zero-dependency Rust CLI for AI agent token efficiency & static audits
+
+USAGE:
+  zing map [--grep <substr>] [--max-bytes <N>] <file...>
+  zing impact [--also <dir>...] [--max-hits <N>] <symbol|route|table> [project_dir]
+  zing diff-context [--staged] [--rev <rev>] [--unified <N>] [--max-lines <N>] [project_dir] [-- <paths...>]
+  zing check [--max-bytes <N>] [--max-lines <N>] [--raw] <cmd1> [cmd2 ...]
+  zing snap [--hook] [--max-bytes <N>] [dir]
+  zing trace-digest [--list] [--top <N>] [--brain-dir <dir>] [conv_id_prefix | latest]
+  zing plugins [--json] [project_dir]
+  zing env-audit [--json] [--catalog <skills_dir>] [project_dir]
+  zing code-audit [--diff] [--stack <s1,s2>] [--severity warn|error] [--strict] [--all] [--json] [--write-baseline] [--no-baseline] [project_dir]
+  zing sql-lint [--dialect auto|mariadb|sqlite] [--strict] <file...>
+  zing skill-audit [--strict] [--telegraphic] [--public] [--blocklist <file>] [--check-git] [--diff <before.md>] [--verify-split <orig.md> <pub.md> <priv.md>] [--doctor [dir]] [dir_or_SKILL.md...]
+  zing sec-audit [--diff] [--probe-cmd <cmd>] [--guest-probe] [--strict] [--json] [project_dir]
+  zing php <registry|list|search|get|check> [args...]
+  zing flutter-audit [--diff] [--info] [--strict] [--all] [--top N] [--json] [--rules <file>] [dir_or_file...]
+
+SUBCOMMANDS:
+  map           Print compact symbol map (line numbers + signatures) for large files
+  impact        Map cross-repo blast radius (Definitions, Schemas, Callers, Tests, Specs) in 1 call
+  diff-context  Format git diff hunks with exact L<start>-L<end> ranges and enclosing signatures
+  check         Run shell commands in parallel; fold ANSI/progress noise into deduplicated errors
+  snap          Print compact workspace/git snapshot (--hook emits SessionStart JSON)
+  trace-digest  Profile agent transcript.jsonl tokens, cache-busting outputs, and errors
+  plugins       Inspect installed Antigravity plugins, skills, hooks, MCP servers & conflicts
+  env-audit     Run 5-layer codebase, toolchain, cache, service, plugin & skill gap audit
+  code-audit    Audit workspace or git diff against stack best-practice & anti-slop rules
+  sql-lint      Enforce snake_case, InnoDB/utf8mb4, DECIMAL money, and index naming on SQL/migrations
+  skill-audit   Audit SKILL.md files, hooks, token budgets, plugin collisions & public-leak rules
+  sec-audit     Parallel zero-sudo security audit (secrets, OSV, RustSec, optional route probe)
+  php           Pure-PHP OOP symbol registry, fast search, and anti-reinvention check
+  flutter-audit Fast static Flutter/Dart UI, responsive layout, and rule-file auditor",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[cfg(not(all(
+    feature = "core",
+    feature = "audit",
+    feature = "php",
+    feature = "flutter"
+)))]
+fn feature_disabled(cmd: &str, feat: &str) -> ExitCode {
+    eprintln!(
+        "zing: subcommand '{cmd}' requires Cargo feature '{feat}' (rebuild with --features {feat})"
+    );
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        print_usage();
+        return ExitCode::from(2);
+    }
+
+    match args[0].as_str() {
+        "plugins" | "plugin-audit" => plugins::run(&args[1..]),
+        "map" | "outline" => {
+            #[cfg(feature = "core")]
+            {
+                map::run(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("map", "core")
+            }
+        }
+        "impact" | "blast" => {
+            #[cfg(feature = "core")]
+            {
+                impact::run(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("impact", "core")
+            }
+        }
+        "diff-context" | "diffcontext" => {
+            #[cfg(feature = "core")]
+            {
+                diff_context::run(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("diff-context", "core")
+            }
+        }
+        "check" | "checks" => {
+            #[cfg(feature = "core")]
+            {
+                check::run(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("check", "core")
+            }
+        }
+        "snap" | "snapshot" => {
+            #[cfg(feature = "core")]
+            {
+                snap::run(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("snap", "core")
+            }
+        }
+        "trace-digest" | "tracedigest" => {
+            #[cfg(feature = "audit")]
+            {
+                trace_digest::run(&args[1..])
+            }
+            #[cfg(not(feature = "audit"))]
+            {
+                feature_disabled("trace-digest", "audit")
+            }
+        }
+        "code-audit" | "codeaudit" => {
+            #[cfg(feature = "audit")]
+            {
+                code_audit::run(&args[1..])
+            }
+            #[cfg(not(feature = "audit"))]
+            {
+                feature_disabled("code-audit", "audit")
+            }
+        }
+        "sql-lint" | "sqllint" => {
+            #[cfg(feature = "audit")]
+            {
+                sql_lint::run(&args[1..])
+            }
+            #[cfg(not(feature = "audit"))]
+            {
+                feature_disabled("sql-lint", "audit")
+            }
+        }
+        "skill-audit" | "skillaudit" => {
+            #[cfg(feature = "audit")]
+            {
+                skill_audit::run(&args[1..])
+            }
+            #[cfg(not(feature = "audit"))]
+            {
+                feature_disabled("skill-audit", "audit")
+            }
+        }
+        "env-audit" | "envaudit" => {
+            #[cfg(feature = "audit")]
+            {
+                env_audit::run(&args[1..])
+            }
+            #[cfg(not(feature = "audit"))]
+            {
+                feature_disabled("env-audit", "audit")
+            }
+        }
+        "sec-audit" | "secaudit" => {
+            #[cfg(feature = "audit")]
+            {
+                sec_audit::run(&args[1..])
+            }
+            #[cfg(not(feature = "audit"))]
+            {
+                feature_disabled("sec-audit", "audit")
+            }
+        }
+        "php" => {
+            #[cfg(feature = "php")]
+            {
+                php_registry::run(&args[1..])
+            }
+            #[cfg(not(feature = "php"))]
+            {
+                feature_disabled("php", "php")
+            }
+        }
+        "flutter-audit" | "flutteraudit" => {
+            #[cfg(feature = "flutter")]
+            {
+                flutter_audit::run(&args[1..])
+            }
+            #[cfg(not(feature = "flutter"))]
+            {
+                feature_disabled("flutter-audit", "flutter")
+            }
+        }
+        "-h" | "--help" | "help" => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        "-V" | "--version" | "version" => {
+            println!("zing {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("zing: unknown subcommand '{other}'");
+            print_usage();
+            ExitCode::from(2)
+        }
+    }
+}
