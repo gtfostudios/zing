@@ -15,3 +15,7 @@ Consult during Pass 2 of `code-auditor` on touched UI screens, car/TV templates,
 ## 3. Concurrency, Cancellation & Trust Boundaries
 - **Lock & task lifetimes**: Confirm Rust `MutexGuard` drops before `.await` and `tokio::select!` branches stay cancel-safe; Go handlers propagate `ctx`, bound fan-out via `errgroup.WithContext` + `SetLimit`, and `defer cancel()`; React computes derived state during render instead of `useEffect` + `setState` loops; Swift 6 UI state isolates to `@MainActor`.
 - **Persistence & I/O**: Verify DB mutations wrap multi-step writes in transactions, file exports use temp-file + atomic `rename`/`os.replace`, and outbound user-supplied URLs validate scheme/DNS against SSRF.
+
+## 4. Documentation & Changelog Freshness (Any Project)
+- **Living docs on code changes**: Flag missing updates to `CHANGELOG.md` (when present), `README.md`, or example config files whenever a diff adds or changes features, CLI flags, config keys, API endpoints, or security behavior.
+- **Companion project docs**: When `COMPATIBILITY.md`, `BENCHMARKS.md`, `SECURITY.md`, `TESTING.md`, `TODO.md`, or architecture specs exist, verify they stay aligned with the current code and test results.
