@@ -6,7 +6,7 @@
 
 A fast, lightweight accelerator built to work alongside Antigravity — adding the local code-intelligence, parallel check folding, and static-audit shortcuts that cut wasted time and token spend before prompts ever hit the LLM.
 
-One standalone Rust binary (~1.1 MB, zero external crates), 19 audited agent skills, and native Antigravity plugin awareness.
+One standalone Rust binary (~1.1 MB, zero external crates), 20 audited agent skills, and native Antigravity plugin awareness.
 
 ## Why zing?
 
@@ -108,9 +108,9 @@ zing inspects all 5 places Antigravity loads plugins, skills, hooks, and MCP ser
 
 ## Included Skills
 
-19 lean, audited skills ship under [`skills/`](skills):
+20 lean, audited skills ship under [`skills/`](skills):
 
-- **Core:** `zing`, `code-auditor`, `env-auditor`, `skill-architect`
+- **Core:** `zing`, `code-auditor`, `effort-routing`, `env-auditor`, `skill-architect`
 - **Backend:** `rust-standards`, `php-standards`, `python-standards`, `go-standards`, `cpp-standards`, `sql-database-standards`
 - **Web & Server:** `web-bun-standards`, `typescript-react-standards`, `linux-web-hardening`, `shell-systemd-standards`
 - **Mobile:** `flutter-dart-standards`, `android-kotlin-standards`, `android-tv-standards`, `android-auto-standards`, `swift-apple-standards`

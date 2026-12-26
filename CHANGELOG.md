@@ -4,6 +4,13 @@ All notable changes to `zing` are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Skill (`skills/effort-routing/`):** Dynamic thinking-effort routing rubric (`Low` / `Medium` / `High` / `XHigh`) for Antigravity subagents, staged `run_workflow` pipelines, and `/swarm` workers (20 bundled public skills total).
+
+---
+
 ## [0.1.0] — 2026-12-25 — Initial Release
 
 ### Added
