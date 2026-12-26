@@ -1,0 +1,16 @@
+name: "zing"
+arch: "${PKG_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+section: "devel"
+priority: "optional"
+maintainer: "GTFO Studios <packages@gtfostudios.com>"
+description: "Fast zero-dependency Rust CLI for AI agent token efficiency, symbol maps, cross-repo impact, parallel checks, and static audits"
+homepage: "https://github.com/gtfostudios/zing"
+license: "MIT"
+
+contents:
+  - src: "${PKG_BIN_PATH}"
+    dst: "/usr/bin/zing"
+    file_info:
+      mode: 0755
