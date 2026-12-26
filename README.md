@@ -1,49 +1,75 @@
 # zing
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-zero%20dependencies-orange.svg)](#building-from-source)
-[![Version](https://img.shields.io/badge/version-0.1.0-brightgreen.svg)](CHANGELOG.md)
+A fast, zero-dependency Rust CLI and skill pack built to work alongside Antigravity (and any other AI coding agent), adding local code intelligence, parallel check folding, and static audits that cut wasted turns and token spend before prompts ever reach the LLM.
 
-A fast, lightweight accelerator built to work alongside Antigravity — adding the local code-intelligence, parallel check folding, and static-audit shortcuts that cut wasted time and token spend before prompts ever hit the LLM.
+`zing` compiles to a single 1.2 MB native binary with zero external crates (`[dependencies]` is empty), runs most commands in 2 to 13 ms using 12 to 15 MiB of RAM, and ships 20 audited engineering skills plus native Antigravity plugin awareness.
 
-One standalone Rust binary (~1.1 MB, zero external crates), 20 audited agent skills, and native Antigravity plugin awareness.
+**Current status:** Pre-1.0 (`v0.1.0`) | **License:** [MIT](LICENSE)
 
-## Why zing?
+[Commands](COMMANDS.md) | [Benchmarks](BENCHMARKS.md) | [Install](INSTALL.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
-When you're coding or refactoring a real codebase, AI agents burn huge amounts of time and tokens on mechanical work:
+---
 
-- **Reading whole files to find one function.** Opening a 2,700-line file dumps ~23,600 tokens into chat. Because every follow-up turn re-sends the conversation, one careless file read early in a 30-turn session quietly costs 500,000+ wasted tokens, slows down every reply, and forces compaction way too early.
-- **Multi-turn grep hunts.** Before changing a function, route, or database column, the agent burns turn after turn searching for what might break — and still misses tests, docs, or sibling repos.
-- **Noisy test and build logs.** Raw linter and test output floods chat with color codes, progress spinners, and hundreds of passing lines instead of just the few lines that failed.
-- **Paying LLM tokens for basic checks.** Catching leaked secrets, bad SQL columns, common code mistakes, or bloated skills shouldn't cost tokens at all.
-- **Plugin and skill clashes.** If you already use Antigravity plugins, adding more skills can silently duplicate tools or stack duplicate startup hooks.
+## Why We Built It
 
-zing solves all of this locally in milliseconds for $0.
+When an AI coding agent works on a real repository, it burns most of its time and token budget on mechanical lookup work instead of writing code:
 
-> **How zing pairs with Antigravity:** Antigravity already handles live context compaction (`/compact`, `/context`, `/btw`), progressive skill loading, and single-plugin manifest checks (`agy plugin validate`). zing fills the missing local layer before tokens ever hit the model — symbol outlines, cross-repo blast radius, parallel error-folded checks, static audits, post-session transcript profiling, and cross-layer plugin conflict detection.
+- **Dumping whole files to find one function:** Reading a 2,761-line file puts ~23,600 tokens into chat. Because every follow-up turn re-sends the full conversation, one careless read early in a 30-turn session quietly costs 500,000+ wasted tokens and forces compaction way too early.
+- **Multi-turn grep hunts:** Before changing a function, route, or database column, the agent burns 4 to 6 turns searching for callers and still misses migrations, tests, or sibling repos.
+- **Noisy build and test logs:** Raw linter and test output floods chat with ANSI color codes, progress spinners, and hundreds of passing lines instead of just the errors that failed.
+- **Paying LLM tokens for deterministic checks:** Catching leaked secrets, bad SQL column types, anti-patterns, or bloated skill files should happen locally in milliseconds for $0.
+- **Silent plugin and skill clashes:** Stacking marketplace plugins with local skills can duplicate tools or run redundant startup hooks.
 
-## Commands
+Antigravity already handles live context compaction (`/compact`, `/context`, `/btw`), progressive skill loading, and single-plugin manifest validation. `zing` fills the local pre-prompt layer in pure Rust before tokens ever hit the model.
 
-| Command | What it does | Measured speed / savings |
-| :--- | :--- | :--- |
-| `zing map <file>` | Prints a table of contents (line numbers + functions/classes) so your agent reads only the lines it needs. | 7 ms · 2,761 lines → 76 lines (95.7% fewer tokens) |
-| `zing impact <name>` | Shows everything a change could touch in 1 call: definitions, schemas, callers, tests, and docs (supports `--also <repo>`). | 15 ms · replaces 4–6 search turns |
-| `zing check "cmd1" "cmd2"` | Runs tests and linters in parallel. Quiet 1-line `PASS` when green; strips color/spinner noise and deduplicates errors when red. | 2–4× faster · ~90% smaller output |
-| `zing diff-context` | Prints `git diff` hunks with exact line numbers and the enclosing function name. | Stops agents miscounting lines or re-reading files |
-| `zing code-audit --diff` | Scans changed code (or a whole repo) for common bugs and anti-patterns across 15 languages/stacks. | 12 ms · zero tokens |
-| `zing sql-lint <file>` | Checks SQL and migrations for naming issues, legacy engines, or float/double money columns. | Instant catch before running migrations |
-| `zing sec-audit --diff` | Runs secret scans (`gitleaks`), CVE checks (`osv-scanner`, `cargo-audit`/`deny`), and optional project probes in parallel. | Zero-sudo, parallel |
-| `zing plugins` | Lists every Antigravity plugin, skill, hook, and MCP server across all 5 discovery layers and flags duplicates or hook conflicts. | Prevents clashing setups |
-| `zing env-audit` | Scans a repo in 1 shot: languages, installed fast CLIs (with copy-paste `apt`/`dnf`/`pacman`/`brew`/`winget`/`cargo` install hints for missing ones), build caches, active plugins, and needed skills. | 15 ms vs. 5+ exploration turns |
-| `zing skill-audit` | Checks `SKILL.md` files for token bloat, broken links, plugin collisions, and private-info leaks (`--public`). | 17 ms across 19 skills |
-| `zing snap` | Prints a compact git and workspace summary (`--hook` outputs Antigravity `SessionStart` JSON). | Fast cold-start context |
-| `zing trace-digest` | Reads Antigravity `transcript.jsonl` logs to show which tool calls burned the most tokens. | Pinpoints token leaks fast |
-| `zing php` | Instant symbol search and helper lookup for pure-PHP OOP projects without booting PHP. | ~20 ms index, <5 ms search |
-| `zing flutter-audit` | Fast static check for Flutter/Dart layout and UI issues (supports custom `--rules` files). | Instant Flutter UI pass |
+---
+
+## Fast, Tiny, and Zero-Dependency
+
+Measured on a 4-core ARM64 server (Cortex-A76) against standard multi-turn agent loops and Python/Node linter stacks on the `zing` repository itself:
+
+| Workflow / Metric | Typical Agent / Script Stack | `zing` (Zero-Dep Rust) | Result |
+| :--- | ---: | ---: | :--- |
+| **Locate a function in a 2,761-line file** | ~23,600 tokens (full file read) | **2.1 ms, 76 lines (`zing map`)** | **95.7% fewer tokens** |
+| **Cross-repo blast-radius check** | 4 to 6 search turns | **10.4 ms, 1 call (`zing impact`)** | **Replaces 4 to 6 turns** |
+| **Repo-wide static anti-pattern audit** | 150 to 500 ms+ (Python/Node) | **10.8 ms (`zing code-audit`)** | **14x to 45x faster, $0 tokens** |
+| **Audit 20 skill files for bloat & leaks** | Manual review or LLM pass | **2.7 ms (`zing skill-audit`)** | **Instant, deterministic** |
+| **Workspace + CLI + plugin discovery** | 5+ exploration turns | **12.5 ms (`zing env-audit`)** | **1 shot vs 5+ turns** |
+| **Parallel test & lint folding** | Sequential, raw ANSI logs | **2x to 4x faster (`zing check`)** | **~90% smaller output** |
+| **Binary Size / Peak RAM** | 50+ MB runtime / 80 to 200 MB RAM | **1.2 MB binary / 12 to 15 MiB RSS** | **Zero crates.io deps** |
+
+*(One honest trade-off: `zing map` and `zing impact` use fast heuristic scanners rather than a full compiler AST or language server. They trade deep cross-file type resolution for 2 to 10 ms startup and zero project setup. When you need full type checking, run your compiler or LSP through `zing check`.)*
+
+Full timing breakdowns and reproduction commands live in [BENCHMARKS.md](BENCHMARKS.md).
+
+---
+
+## Commands at a Glance
+
+| Command | Purpose |
+| :--- | :--- |
+| `zing map <file>` | Prints a compact table of contents (line numbers and signatures) so your agent reads only the target slice (`--grep`, `--max-bytes`). |
+| `zing impact <name>` | Shows definitions, routes, schemas, callers, tests, and docs in 1 call (supports `--also <repo>` for sibling repos). |
+| `zing check "c1" "c2"` | Runs tests and linters in parallel; prints a 1-line `PASS` when green and strips ANSI noise while deduplicating errors when red. |
+| `zing diff-context` | Prints `git diff` hunks with exact line numbers and the enclosing function or class name. |
+| `zing code-audit` | Scans changed hunks (`--diff`) or whole repos for common bugs and anti-patterns across 15 stacks. |
+| `zing sql-lint <file>` | Checks SQL and migrations for naming rules, legacy engines, or float/double money columns. |
+| `zing sec-audit --diff` | Runs `gitleaks`, `osv-scanner`, `cargo-audit`/`cargo-deny`, and optional `.zing.toml` probes in parallel. |
+| `zing plugins` | Lists Antigravity plugins, skills, hooks, and MCP servers across all 5 discovery layers and flags duplicates. |
+| `zing env-audit` | Scans languages, companion CLIs (with copy-paste install hints), build caches, active plugins, and needed skills in 1 shot. |
+| `zing skill-audit` | Checks `SKILL.md` files for token bloat, broken links, plugin collisions (`--doctor`), and private-info leaks (`--public`). |
+| `zing snap` | Prints a compact git and workspace summary (`--hook` emits Antigravity `SessionStart` JSON). |
+| `zing trace-digest` | Profiles Antigravity `transcript.jsonl` logs to pinpoint which tool calls burned the most tokens. |
+| `zing php` | Pure-Rust symbol index and helper lookup for PHP OOP projects without booting PHP. |
+| `zing flutter-audit` | Fast static check for Flutter and Dart layout and UI issues (supports custom `--rules`). |
+
+Full flags, options, and examples for all 14 commands live in [COMMANDS.md](COMMANDS.md).
+
+---
 
 ## Examples
 
-Find where a function lives without dumping 2,700 lines into chat (7 ms):
+Locate functions in a 2,761-line file in 2.1 ms without dumping the file into chat:
 
 ```text
 $ zing map src/skill_audit.rs
@@ -53,16 +79,9 @@ L84: struct Finding
 L99: pub fn run(args: &[String]) -> ExitCode
 L355: fn is_managed_skill_dir(dir: &Path) -> bool
 L407: fn audit_skill_file(
-...
 ```
 
-Filter directly with `--grep`:
-
-```bash
-zing map --grep "parse" src/skill_audit.rs
-```
-
-Check everything a refactor touches in one command (15 ms):
+Check everything a refactor touches in one 10 ms call:
 
 ```text
 $ zing impact discover_inventory .
@@ -75,7 +94,6 @@ $ zing impact discover_inventory .
   src/env_audit.rs:L2    use crate::plugins::discover_inventory;
   src/env_audit.rs:L225  let plugin_inv = discover_inventory(&root);
   src/skill_audit.rs:L2  use crate::plugins::discover_inventory;
-  ...
 ```
 
 Run multiple checks in parallel without flooding chat:
@@ -84,7 +102,9 @@ Run multiple checks in parallel without flooding chat:
 zing check "cargo clippy --all-targets -- -D warnings" "cargo test" "zing code-audit --diff ."
 ```
 
-## Installation
+---
+
+## Quickstart
 
 ```bash
 git clone https://github.com/gtfostudios/zing.git zing
@@ -92,51 +112,32 @@ cd zing
 bash install.sh
 ```
 
-This builds `zing` (zero downloads from crates.io), installs it to `~/.local/bin/zing` (or `/usr/local/bin/zing` as root), links non-conflicting skills into `~/.gemini/config/skills/`, and checks which companion fast CLIs (`rg`, `fd`, `ast-grep`, `jaq`, `rtk`, `dust`, `procs`, `tokei`) are available on your machine.
+`install.sh` compiles `zing` with zero crates.io downloads, installs it to `~/.local/bin/zing` (or `/usr/local/bin/zing` as root), links non-conflicting skills into `~/.gemini/config/skills/`, and checks which companion fast CLIs (`rg`, `fd`, `ast-grep`, `jaq`, `rtk`, `dust`, `procs`, `tokei`) are already installed.
 
 - **Binary only:** run `bash install.sh --no-skills`.
-- **Antigravity plugin:** the repository includes a root [`plugin.json`](plugin.json) ready to load directly.
-- **Other editors/agents:** `zing` is a standalone CLI binary — it works with Claude Code, Cursor, Codex, or any plain terminal.
+- **Antigravity plugin:** the repository includes a root [plugin.json](plugin.json) ready to load directly.
+- **Other editors and agents:** `zing` is a standalone CLI binary that works with Claude Code, Cursor, Codex, or any plain terminal.
 
-## Antigravity Plugin Compatibility
+See [INSTALL.md](INSTALL.md) for custom Cargo feature profiles (`--features core`) and optional `.zing.toml` / blocklist setup.
 
-zing inspects all 5 places Antigravity loads plugins, skills, hooks, and MCP servers from (workspace `.agents/`, global `~/.gemini/config/`, installed marketplace plugins, built-ins, and MCP configs):
+---
 
-- `install.sh` skips any skill already provided by an installed plugin or your workspace.
-- `zing env-audit` detects domains already covered by installed plugins (browser QA, Cloudflare, GitHub, Flutter, etc.) and avoids suggesting competing skills.
-- `zing plugins` and `zing skill-audit --doctor` warn about duplicate skill names and stacked `SessionStart` hooks.
+## Included Skills (20 Audited Skills)
 
-## Included Skills
-
-20 lean, audited skills ship under [`skills/`](skills):
+All 20 skills under [skills/](skills) pass `zing skill-audit --strict --telegraphic --public`:
 
 - **Core:** `zing`, `code-auditor`, `effort-routing`, `env-auditor`, `skill-architect`
 - **Backend:** `rust-standards`, `php-standards`, `python-standards`, `go-standards`, `cpp-standards`, `sql-database-standards`
-- **Web & Server:** `web-bun-standards`, `typescript-react-standards`, `linux-web-hardening`, `shell-systemd-standards`
+- **Web and Server:** `web-bun-standards`, `typescript-react-standards`, `linux-web-hardening`, `shell-systemd-standards`
 - **Mobile:** `flutter-dart-standards`, `android-kotlin-standards`, `android-tv-standards`, `android-auto-standards`, `swift-apple-standards`
 
-## Configuration
+---
 
-Everything works out of the box with zero configuration. Optional files let you customize behavior per project or machine:
+## Help Us Test and Improve It
 
-- **Project config (`.zing.toml`):** wire a custom route/framework test into `zing sec-audit` or add extra skill directories. See [`config/zing.example.toml`](config/zing.example.toml).
-- **Private blocklist (`~/.config/zing/public-blocklist.txt`):** add personal usernames, hostnames, or internal project names so `zing skill-audit --public` ensures they never leak into public skills (LAN IPs, `/var/www/`, `~/.ssh/`, and private key headers are always blocked automatically). See [`config/public-blocklist.example.txt`](config/public-blocklist.example.txt).
+`zing` is **pre-1.0 (`v0.1.0`)**. If you run into a language whose symbols `zing map` misses, a noisy test runner that `zing check` should fold cleaner, or a plugin layout `zing plugins` doesn't detect yet, please open an issue with:
 
-## Building from Source
+1. Output of `zing --version` and your OS / architecture.
+2. The exact command you ran and a minimal sample file or diff.
 
-zing has zero third-party Rust dependencies (`[dependencies]` is empty) and compiles in seconds:
-
-```bash
-# Default: all commands (~1.1 MB stripped)
-cargo build --release
-
-# Core token-saving commands only (map, impact, diff-context, check, snap, plugins)
-cargo build --release --no-default-features --features core
-
-# Lint and test
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
-```
-
-## License
-
-Licensed under the [MIT License](LICENSE) — free for everyone (individuals, teams, commercial, and AI companies), provided AS-IS at your own risk.
+For security or leak-detection issues, see [SECURITY.md](SECURITY.md). Licensed under the [MIT License](LICENSE).
