@@ -618,6 +618,18 @@ fn audit_skill_file(
         });
     }
 
+    // 4b. Hybrid Compute Constitution check: flag oversized inline shell/python blocks (>20L)
+    if check_telegraphic {
+        for (lang, block_lines) in find_oversized_script_blocks(body, 20) {
+            findings.push(Finding {
+                severity: Severity::Warn,
+                message: format!(
+                    "Inline fenced '{lang}' block is {block_lines} lines (>20L); offload to a Rust CLI subcommand or Tier-3 scripts/ file"
+                ),
+            });
+        }
+    }
+
     // 5. Optional STE100 / telegraphic prose-fat lint (--telegraphic)
     if check_telegraphic {
         let lower_body = strip_fenced_blocks(body).to_ascii_lowercase();
@@ -905,6 +917,46 @@ fn strip_fenced_blocks(body: &str) -> String {
         }
     }
     out
+}
+
+/// Detect inline fenced shell/python blocks exceeding `max_lines` inside SKILL.md bodies.
+fn find_oversized_script_blocks(body: &str, max_lines: usize) -> Vec<(String, usize)> {
+    let mut hits = Vec::new();
+    let mut in_fence = false;
+    let mut fence_lang = String::new();
+    let mut count = 0usize;
+
+    for line in body.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("```") {
+            if !in_fence {
+                in_fence = true;
+                fence_lang = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                count = 0;
+            } else {
+                if count > max_lines
+                    && matches!(
+                        fence_lang.as_str(),
+                        "sh" | "bash" | "zsh" | "shell" | "python" | "py" | "python3"
+                    )
+                {
+                    hits.push((fence_lang.clone(), count));
+                }
+                in_fence = false;
+                fence_lang.clear();
+                count = 0;
+            }
+            continue;
+        }
+        if in_fence {
+            count += 1;
+        }
+    }
+    hits
 }
 
 fn parse_frontmatter(content: &str) -> Option<(String, String, &str)> {

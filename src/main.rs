@@ -1,4 +1,4 @@
-#[cfg(feature = "audit")]
+#[cfg(any(feature = "core", feature = "audit"))]
 mod config;
 mod plugins;
 
@@ -7,11 +7,21 @@ mod check;
 #[cfg(feature = "core")]
 mod diff_context;
 #[cfg(feature = "core")]
+mod hook;
+#[cfg(feature = "core")]
 mod impact;
 #[cfg(feature = "core")]
 mod map;
 #[cfg(feature = "core")]
+mod offload;
+#[cfg(feature = "core")]
+mod slice;
+#[cfg(feature = "core")]
 mod snap;
+#[cfg(feature = "core")]
+mod verify;
+#[cfg(feature = "core")]
+mod wait;
 
 #[cfg(feature = "audit")]
 mod code_audit;
@@ -41,12 +51,17 @@ fn print_usage() {
 zing {} — zero-dependency Rust CLI for AI agent token efficiency & static audits
 
 USAGE:
-  zing map [--grep <substr>] [--max-bytes <N>] <file...>
+  zing map [--grep <substr>] [--range] [--max-bytes <N>] <file...>
+  zing slice [--max-bytes <N>] [--context <N>] <file> <symbol...>
   zing impact [--also <dir>...] [--max-hits <N>] <symbol|route|table> [project_dir]
   zing diff-context [--staged] [--rev <rev>] [--unified <N>] [--max-lines <N>] [project_dir] [-- <paths...>]
   zing check [--max-bytes <N>] [--max-lines <N>] [--raw] <cmd1> [cmd2 ...]
-  zing snap [--hook] [--max-bytes <N>] [dir]
-  zing trace-digest [--list] [--top <N>] [--brain-dir <dir>] [conv_id_prefix | latest]
+  zing verify [--diff | --all] [--raw] [--max-bytes <N>] [dir]
+  zing wait <--tcp host:port | --http http://url> [--expect 200|2xx] [--timeout <sec>]
+  zing offload [--local] [--dry-run] [--raw] [--cmd <shell>] [--pull <rel>] [--target <name>] [dir]
+  zing snap [--hook] [--full] [--max-bytes <N>] [dir]
+  zing hook <session-start|pre-invocation|pre-tool-use>
+  zing trace-digest [--list | --fleet [--days <N>]] [--top <N>] [--brain-dir <dir>] [conv_id_prefix | latest]
   zing plugins [--json] [project_dir]
   zing env-audit [--json] [--catalog <skills_dir>] [project_dir]
   zing code-audit [--diff] [--stack <s1,s2>] [--severity warn|error] [--strict] [--all] [--json] [--write-baseline] [--no-baseline] [project_dir]
@@ -58,11 +73,16 @@ USAGE:
 
 SUBCOMMANDS:
   map           Print compact symbol map (line numbers + signatures) for large files
+  slice         Extract exact line-numbered symbol body (brace/indent balanced)
   impact        Map cross-repo blast radius (Definitions, Schemas, Callers, Tests, Specs) in 1 call
   diff-context  Format git diff hunks with exact L<start>-L<end> ranges and enclosing signatures
   check         Run shell commands in parallel; fold ANSI/progress noise into deduplicated errors
-  snap          Print compact workspace/git snapshot (--hook emits SessionStart JSON)
-  trace-digest  Profile agent transcript.jsonl tokens, cache-busting outputs, and errors
+  verify        Auto-detect changed files and run mapped checks in parallel (1-shot scorecard)
+  wait          Exponential-backoff TCP/HTTP readiness poller (replaces sleep loops)
+  offload       Config-driven remote build offloader with secret/cache excludes and local fallback
+  snap          Print workspace/git snapshot (--hook emits 0-token micro-pulse when clean)
+  hook          Sub-2ms Antigravity lifecycle hooks (session-start, pre-invocation, pre-tool-use)
+  trace-digest  Profile transcript.jsonl tokens, --fleet fuel economy & 3-Session Rule candidates
   plugins       Inspect installed Antigravity plugins, skills, hooks, MCP servers & conflicts
   env-audit     Run 5-layer codebase, toolchain, cache, service, plugin & skill gap audit
   code-audit    Audit workspace or git diff against stack best-practice & anti-slop rules
@@ -107,6 +127,16 @@ fn main() -> ExitCode {
                 feature_disabled("map", "core")
             }
         }
+        "slice" => {
+            #[cfg(feature = "core")]
+            {
+                slice::run(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("slice", "core")
+            }
+        }
         "impact" | "blast" => {
             #[cfg(feature = "core")]
             {
@@ -137,6 +167,36 @@ fn main() -> ExitCode {
                 feature_disabled("check", "core")
             }
         }
+        "verify" => {
+            #[cfg(feature = "core")]
+            {
+                verify::run(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("verify", "core")
+            }
+        }
+        "wait" => {
+            #[cfg(feature = "core")]
+            {
+                wait::run(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("wait", "core")
+            }
+        }
+        "offload" => {
+            #[cfg(feature = "core")]
+            {
+                offload::run(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("offload", "core")
+            }
+        }
         "snap" | "snapshot" => {
             #[cfg(feature = "core")]
             {
@@ -145,6 +205,16 @@ fn main() -> ExitCode {
             #[cfg(not(feature = "core"))]
             {
                 feature_disabled("snap", "core")
+            }
+        }
+        "hook" => {
+            #[cfg(feature = "core")]
+            {
+                hook::run(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("hook", "core")
             }
         }
         "trace-digest" | "tracedigest" => {

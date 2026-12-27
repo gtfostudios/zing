@@ -1,39 +1,43 @@
 ---
 name: zing
 description: >-
-  On-demand zero-dep Rust `zing` CLI for >500-line symbol maps, impact, diff-context, parallel
-  checks, plugin audits, and SQL/skill lint. Trigger ONLY when native tools need `zing`; skip small reads.
+  On-demand zero-dep Rust `zing` CLI for >500L symbol maps/slices, impact, parallel verify,
+  offload, wait, hooks, and audits. Trigger ONLY when native tools need `zing`; skip small reads.
 ---
 
-# `zing` — Native-Agent-First + On-Demand Token Accelerator
+# `zing` — Native-Agent-First + Zero-Copy Token Accelerator
 
-**BLUF**: Use native agent tools first (`read_file`, `edit_file`, subagents). Call `zing` on demand for >500-line symbol maps, blast-radius impact, parallel multi-check folding, plugin conflict detection, and deterministic static audits.
+**BLUF**: Use native agent tools first (`read_file`, `edit_file`, subagents). Call `zing` on demand for `>500L` maps/slices, blast-radius impact, parallel verification, remote build offloading, readiness polling, hooks, and static audits.
 
 ## Routing Matrix (`IF / THEN`)
 
 | Condition | Command |
 | :--- | :--- |
-| File ≤500 lines or known slice | Native `read_file` (batch independent reads in parallel) |
-| Unfamiliar file **>500 lines** | `zing map [--grep <term>] <file...>` → targeted `read_file(StartLine, EndLine)` |
-| Shared contract / cross-repo blast radius | `zing impact [--also <repo>...] <symbol\|route\|table> [dir]` |
+| File `≤500L` or known slice | Native `read_file` (batch independent reads in parallel) |
+| Known keyword or error string | `rg -n` directly (never run blind `zing map` ahead of `rg`) |
+| Unfamiliar file **>500L** (no grep term yet) | `zing map --grep "a\|b" [--range] <file1> [file2...]` → targeted `read_file` |
+| Known symbol in large file(s) | `zing slice [-C <N>] <file> <sym...>` or `<f1>:<s1> <f2>:<s2>` |
+| Shared contract / cross-repo blast radius | `zing impact [-C 2] [--also <repo>...] <symbol\|route\|table> [dir]` |
 | Line-numbered + signature-anchored diff | `zing diff-context [--staged] [--rev <rev>] [dir] [-- <paths...>]` |
-| 2+ independent lint/test commands | `zing check "<cmd1>" "<cmd2>" ...` (parallel; silent on `PASS`, folded stderr on `FAIL`) |
+| 2+ independent lint/test commands | `zing check "cargo fmt --check" "cargo clippy --all-targets -- -D warnings && cargo test"` |
+| End-of-task verification (`≥2` checks) | `zing verify --diff [dir]` (auto-maps changed extensions via `.zing.toml`) |
+| Service readiness polling (never `sleep`) | `zing wait <--tcp host:port \| --http http://url> [--expect 200\|2xx]` |
+| Heavy remote build / cross-compile | `zing offload [--dry-run] [--local] [--cmd <shell>] [--pull <rel>] [dir]` |
 | Changed-hunk or workspace anti-slop scan | `zing code-audit [--diff] [dir]` |
 | Migration or `.sql` schema file | `zing sql-lint [--dialect sqlite\|mariadb] [--strict] <file...>` |
 | Pure-PHP OOP helper search / ratchet | `zing php search <query>` · `zing php get <Sym>` · `zing php check --diff` |
 | Antigravity plugin & skill conflict audit | `zing plugins [dir]` · `zing env-audit [dir]` |
 | `SKILL.md` / hooks / public-leak audit | `zing skill-audit [--strict] [--telegraphic] [--public] [--doctor [dir]] [path...]` |
 | Security scan (secrets, OSV, RustSec) | `zing sec-audit [--diff] [dir]` |
-| Transcript token / cache-bust profiler | `zing trace-digest [--list] [--top <N>] [conv_id \| latest]` |
-| Cold repo overview | `zing snap [dir]` (on demand only) |
+| Transcript / fuel-economy / 3-Session audit | `zing trace-digest [--list \| --fleet [--days <N>]] [conv_id \| latest]` |
+| Antigravity hooks (sub-2ms, fail-open) | `zing hook <session-start\|pre-invocation\|pre-tool-use>` |
+| Cold repo overview | `zing snap [--hook] [dir]` (`--hook` emits `{}` when clean) |
 
-## Companion Fast CLIs (Use When Installed; Fall Back Cleanly)
-Run `zing env-audit` once per machine/workspace to see what is installed (and get copy-paste OS install hints for any missing ones):
-- **Search**: `rg` over `grep` · `fd` over `find` · `ast-grep` for structural AST queries
-- **Data & Logs**: `jaq` (or `jq`) for JSON slicing · `rtk` for noisy single-command shell output (`zing check` for 2+ parallel commands)
-- **System & Stats**: `dust` over `du` · `procs` over `ps` · `tokei` for instant LOC/language counts
+## Companion Fast CLIs
+`rg` over `grep` · `fd` over `find` · `ast-grep` for AST queries · `jaq` (or `jq`) for JSON · `rtk` for verbose single commands (`zing check` for 2+ parallel commands) · `dust` over `du` · `procs` over `ps` · `tokei` for LOC stats.
 
-## Hard Rules
-- **STOP condition**: Once `zing map` or `rg` locates target lines, read **only** those slices—never dump whole >500-line files.
-- **Zero conflict with installed plugins**: Run `zing plugins` or `zing env-audit` before mounting new skills so installed Antigravity plugins are never shadowed or duplicated.
-- **NEVER** wrap a single simple shell command in `zing check` or replace native `read_file`/`edit_file` with shell redirects.
+## Hard Rules (Break-Even Discipline)
+- **STOP condition**: Once `rg -n` or `zing map --grep`/`slice` locates target lines, read **only** those slices — never run blind parallel full-file maps or dump whole `>500L` files.
+- **Skip on Tiny/Small jobs**: Do NOT run `zing map`, `zing slice`, `zing impact`, `zing offload`, or subagents on small repos (`<20` files or `<5k` LOC) or `<10s` checks — `rg -n` + native `read_file` finishes in fewer turns; reserve `zing impact` for large/multi-repo trees.
+- **Kill-switches**: `ZING_HOOK_RAW=1` (skip rewrites/read-guard) · `ZING_HOOK_DISABLE=1` (bypass all `zing hook` events).
+- **NEVER** replace native `read_file`/`edit_file` with shell redirects or duplicate installed plugin tools.

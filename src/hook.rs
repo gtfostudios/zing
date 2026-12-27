@@ -1,0 +1,884 @@
+//! Sub-2ms Antigravity lifecycle hooks (`zing hook`).
+//!
+//! Strictly follows camelCase protojson hook contracts and fails open (`{}` / `allow`) on errors:
+//! - `session-start`: micro-pulse via `snap::build_hook_micro_pulse` (`{}` when clean/non-git).
+//! - `pre-invocation`: 0-model-token `metadata.user_markdown` nudge at 120k/200k context tokens.
+//! - `pre-tool-use`: verbose-only pure-Rust `rtk` rewrite + single-shot >24 KB code / >20 KB step-log `read_file` guard.
+
+use crate::map::{detect_lang, extract_symbols};
+use crate::skill_audit::{parse_mini_json, JsonVal};
+use crate::snap::{build_hook_micro_pulse, extract_first_workspace_path, json_escape};
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
+use std::process::ExitCode;
+
+const DEFAULT_CTX_WARN_1: u64 = 120_000;
+const DEFAULT_CTX_WARN_2: u64 = 200_000;
+const CTX_RESET_BELOW: u64 = 80_000;
+const MAX_UNBOUNDED_READ_BYTES: u64 = 24 * 1024;
+const MAX_UNBOUNDED_STEP_LOG_BYTES: u64 = 20 * 1024;
+const LARGE_DIR_LS_THRESHOLD: usize = 25;
+const MAX_CHAIN_SEGMENTS: usize = 6;
+const MAX_MAP_HINT_BYTES: usize = 1800;
+
+pub fn run(args: &[String]) -> ExitCode {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    if disabled_response(sub, env::var("ZING_HOOK_DISABLE").ok().as_deref())
+        .map(|resp| {
+            println!("{resp}");
+        })
+        .is_some()
+    {
+        return ExitCode::SUCCESS;
+    }
+    let mut stdin_bytes = Vec::new();
+    let _ = io::stdin().read_to_end(&mut stdin_bytes);
+
+    let out = match sub {
+        "session-start" => handle_session_start(&stdin_bytes),
+        "pre-invocation" => handle_pre_invocation(&stdin_bytes),
+        "pre-tool-use" => handle_pre_tool_use(&stdin_bytes),
+        "-h" | "--help" | "" => {
+            eprintln!("Usage: zing hook <session-start|pre-invocation|pre-tool-use>");
+            return ExitCode::SUCCESS;
+        }
+        _ => "{}".to_string(),
+    };
+    println!("{out}");
+    ExitCode::SUCCESS
+}
+
+fn disabled_response(sub: &str, flag: Option<&str>) -> Option<&'static str> {
+    if flag != Some("1") {
+        return None;
+    }
+    match sub {
+        "pre-tool-use" => Some("{\"decision\":\"allow\"}"),
+        "session-start" | "pre-invocation" => Some("{}"),
+        _ => Some("{}"),
+    }
+}
+
+fn handle_session_start(stdin_bytes: &[u8]) -> String {
+    let stdin_str = String::from_utf8_lossy(stdin_bytes);
+    let ws = extract_first_workspace_path(&stdin_str)
+        .map(std::path::PathBuf::from)
+        .or_else(|| env::current_dir().ok());
+    let Some(dir) = ws else {
+        return "{}".to_string();
+    };
+    let pulse = build_hook_micro_pulse(&dir);
+    if pulse.is_empty() {
+        "{}".to_string()
+    } else {
+        format!(
+            "{{\"injectSteps\":[{{\"systemMessage\":{{\"systemMessage\":\"{}\"}}}}]}}",
+            json_escape(&pulse)
+        )
+    }
+}
+
+/// Fast-path byte check: returns true only when `"invocationNum":0` (or absent on first call).
+fn is_turn_start_invocation(raw: &[u8]) -> bool {
+    let key = b"\"invocationNum\"";
+    let Some(pos) = raw.windows(key.len()).position(|w| w == key) else {
+        return true;
+    };
+    let mut i = pos + key.len();
+    while i < raw.len() && matches!(raw[i], b' ' | b'\t' | b'\r' | b'\n' | b':') {
+        i += 1;
+    }
+    if i >= raw.len() {
+        return false;
+    }
+    // Accept only exact literal `0` followed by non-digit
+    raw[i] == b'0' && (i + 1 == raw.len() || !raw[i + 1].is_ascii_digit())
+}
+
+fn handle_pre_invocation(stdin_bytes: &[u8]) -> String {
+    // 1. Sub-millisecond fast path: skip every mid-turn tool-loop invocation
+    if !is_turn_start_invocation(stdin_bytes) {
+        return "{}".to_string();
+    }
+
+    let Ok(raw_str) = std::str::from_utf8(stdin_bytes) else {
+        return "{}".to_string();
+    };
+    let Ok(JsonVal::Obj(fields)) = parse_mini_json(raw_str.trim()) else {
+        return "{}".to_string();
+    };
+    let Some(tr_path) = get_str(&fields, "transcriptPath").filter(|s| !s.is_empty()) else {
+        return "{}".to_string();
+    };
+
+    let Some(ctx_tokens) = read_latest_context_tokens(Path::new(tr_path)) else {
+        return "{}".to_string();
+    };
+
+    let warn_1 = env::var("ZING_CTX_WARN_1")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CTX_WARN_1);
+    let warn_2 = env::var("ZING_CTX_WARN_2")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CTX_WARN_2);
+
+    let bucket = if ctx_tokens >= warn_2 {
+        2u8
+    } else if ctx_tokens >= warn_1 {
+        1u8
+    } else {
+        0u8
+    };
+
+    let state_file = state_path(&fields, ".zing_ctx_state");
+    let prev_bucket = state_file
+        .as_ref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(0);
+
+    if ctx_tokens < CTX_RESET_BELOW {
+        if let Some(ref p) = state_file {
+            if prev_bucket != 0 {
+                let _ = fs::write(p, "0");
+            }
+        }
+        return "{}".to_string();
+    }
+
+    if bucket == 0 || bucket <= prev_bucket {
+        return "{}".to_string();
+    }
+
+    if let Some(ref p) = state_file {
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(p, bucket.to_string());
+    }
+
+    let k = ctx_tokens / 1000;
+    let md = if bucket == 2 {
+        format!(
+            "> **Context gauge: ~{k}k tokens.** Run `/compact` or start a fresh session before an idle break to avoid large KV-cache rebuilds."
+        )
+    } else {
+        format!(
+            "> **Context gauge: ~{k}k tokens.** Consider `/compact` soon or isolating broad reads in a `research` subagent."
+        )
+    };
+
+    // Emit strictly human-visible markdown: empty systemMessage sends 0 tokens to the model.
+    format!(
+        "{{\"injectSteps\":[{{\"systemMessage\":{{\"systemMessage\":\"\",\"metadata\":{{\"user_markdown\":\"{}\"}}}}}}]}}",
+        json_escape(&md)
+    )
+}
+
+/// Reverse-seek the trailing 16 KB of `transcriptPath` to read the newest `input_tokens + cache_read_tokens`.
+fn read_latest_context_tokens(path: &Path) -> Option<u64> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(16 * 1024);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::with_capacity((len - start) as usize);
+    f.read_to_end(&mut tail).ok()?;
+
+    for line in tail.rsplit(|&b| b == b'\n') {
+        if line.is_empty() || !contains_sub(line, b"\"PLANNER_RESPONSE\"") {
+            continue;
+        }
+        let inp = extract_json_u64_bytes(line, b"\"input_tokens\"").unwrap_or(0);
+        let cache = extract_json_u64_bytes(line, b"\"cache_read_tokens\"").unwrap_or(0);
+        let total = inp.saturating_add(cache);
+        if total > 0 {
+            return Some(total);
+        }
+    }
+    None
+}
+
+fn contains_sub(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn extract_json_u64_bytes(line: &[u8], key: &[u8]) -> Option<u64> {
+    let pos = line.windows(key.len()).position(|w| w == key)?;
+    let mut i = pos + key.len();
+    while i < line.len() && matches!(line[i], b' ' | b'\t' | b':') {
+        i += 1;
+    }
+    let start = i;
+    while i < line.len() && line[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    std::str::from_utf8(&line[start..i])
+        .ok()?
+        .parse::<u64>()
+        .ok()
+}
+
+fn handle_pre_tool_use(stdin_bytes: &[u8]) -> String {
+    if env::var("ZING_HOOK_RAW").ok().as_deref() == Some("1") {
+        return "{\"decision\":\"allow\"}".to_string();
+    }
+    let Ok(raw_str) = std::str::from_utf8(stdin_bytes) else {
+        return "{\"decision\":\"allow\"}".to_string();
+    };
+    let Ok(JsonVal::Obj(fields)) = parse_mini_json(raw_str.trim()) else {
+        return "{\"decision\":\"allow\"}".to_string();
+    };
+    let Some(JsonVal::Obj(tc)) = get_field(&fields, "toolCall") else {
+        return "{\"decision\":\"allow\"}".to_string();
+    };
+    let name = get_str(tc, "name").unwrap_or("");
+    let Some(JsonVal::Obj(args)) = get_field(tc, "args") else {
+        return "{\"decision\":\"allow\"}".to_string();
+    };
+
+    match name {
+        "run_command" => {
+            if !rtk_available() {
+                return "{\"decision\":\"allow\"}".to_string();
+            }
+            let cmd = get_str(args, "CommandLine").unwrap_or("");
+            if let Some(rewritten) = maybe_rewrite_rtk(cmd) {
+                return format!(
+                    "{{\"decision\":\"allow\",\"overwrite\":{{\"CommandLine\":\"{}\"}}}}",
+                    json_escape(&rewritten)
+                );
+            }
+            "{\"decision\":\"allow\"}".to_string()
+        }
+        "read_file" => {
+            // Explicit bounded slice reads always pass untouched
+            if get_field(args, "StartLine").is_some() || get_field(args, "EndLine").is_some() {
+                return "{\"decision\":\"allow\"}".to_string();
+            }
+            let target = get_str(args, "Path").unwrap_or("").trim();
+            let is_step_log = is_step_output_log(target);
+            if target.is_empty() || (!is_step_log && is_exempt_from_read_guard(target)) {
+                return "{\"decision\":\"allow\"}".to_string();
+            }
+            let threshold = if is_step_log {
+                MAX_UNBOUNDED_STEP_LOG_BYTES
+            } else {
+                MAX_UNBOUNDED_READ_BYTES
+            };
+            let path = Path::new(target);
+            let Ok(meta) = fs::metadata(path) else {
+                return "{\"decision\":\"allow\"}".to_string();
+            };
+            if meta.len() <= threshold {
+                return "{\"decision\":\"allow\"}".to_string();
+            }
+            // Never block the same path twice in one conversation
+            let warn_file = state_path(&fields, ".zing_read_warned");
+            if let Some(ref wf) = warn_file {
+                if let Ok(prev) = fs::read_to_string(wf) {
+                    if prev.lines().any(|l| l == target) {
+                        return "{\"decision\":\"allow\"}".to_string();
+                    }
+                }
+                if let Some(parent) = wf.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(wf) {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{target}");
+                }
+            }
+            let kb = meta.len() / 1024;
+            let reason = if is_step_log {
+                format!(
+                    "Step output log is {kb} KB (>20 KB) with no StartLine/EndLine. Use `rg` or bounded tail read_file(StartLine,EndLine), or re-run to force full read."
+                )
+            } else {
+                let map_hint = build_compact_map_hint(path);
+                format!(
+                    "File is {kb} KB (>24 KB) with no StartLine/EndLine. Use targeted read_file(StartLine,EndLine) or `zing slice`, or re-run to force full read.\n{map_hint}"
+                )
+            };
+            format!(
+                "{{\"decision\":\"deny\",\"reason\":\"{}\"}}",
+                json_escape(&reason)
+            )
+        }
+        _ => "{\"decision\":\"allow\"}".to_string(),
+    }
+}
+
+fn rtk_available() -> bool {
+    Path::new("/usr/local/bin/rtk").is_file()
+        || env::var("PATH")
+            .ok()
+            .is_some_and(|p| env::split_paths(&p).any(|d| d.join("rtk").is_file()))
+}
+
+/// Strict pure-Rust verbose-only `rtk` rewrite allowlist.
+/// Supports safe `&&` chains (1..=6 segments), rewriting only high-output segments while
+/// rejecting pipes, redirects, `||`, `;`, subshells, heredocs, SSH, and low-output commands.
+pub(crate) fn maybe_rewrite_rtk(cmd: &str) -> Option<String> {
+    let t = cmd.trim();
+    if t.is_empty() || t.contains('\n') || t.contains('\r') {
+        return None;
+    }
+    for banned in ["|", ">", "<", "||", ";", "$(", "`", "<<"] {
+        if t.contains(banned) {
+            return None;
+        }
+    }
+    let segments: Vec<&str> = t.split("&&").map(str::trim).collect();
+    if segments.is_empty()
+        || segments.len() > MAX_CHAIN_SEGMENTS
+        || segments.iter().any(|s| s.is_empty())
+    {
+        return None;
+    }
+    let mut cwd: Option<std::path::PathBuf> = None;
+    let mut rewritten_any = false;
+    let mut out_segs: Vec<String> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        if let Some(target) = seg.strip_prefix("cd ") {
+            let dir_str = target.trim().trim_matches(|c| c == '"' || c == '\'');
+            if !dir_str.is_empty() {
+                let p = Path::new(dir_str);
+                cwd = Some(if p.is_absolute() {
+                    p.to_path_buf()
+                } else if let Some(ref base) = cwd {
+                    base.join(p)
+                } else {
+                    p.to_path_buf()
+                });
+            }
+            out_segs.push(seg.to_string());
+            continue;
+        }
+        if should_rewrite_segment(seg, cwd.as_deref()) {
+            out_segs.push(format!("rtk {seg}"));
+            rewritten_any = true;
+        } else {
+            out_segs.push(seg.to_string());
+        }
+    }
+    if rewritten_any {
+        Some(out_segs.join(" && "))
+    } else {
+        None
+    }
+}
+
+fn should_rewrite_segment(t: &str, cwd: Option<&Path>) -> bool {
+    for prefix in [
+        "rtk ", "zing ", "gfast ", "wa ", "sudo ", "ssh ", "rsync ", "scp ",
+    ] {
+        if t.starts_with(prefix) {
+            return false;
+        }
+    }
+
+    if matches_subcmd(t, "cargo", &["test", "check", "clippy", "build"]) {
+        !t.contains("--message-format") && !has_any_token(t, &["-q", "--quiet"])
+    } else if matches_subcmd(t, "git", &["diff", "log"]) {
+        !has_any_token(
+            t,
+            &["--name-only", "--name-status", "--stat", "--shortstat"],
+        ) && !has_small_git_limit(t)
+    } else if t.starts_with("rg ") {
+        !has_any_token(
+            t,
+            &[
+                "-c",
+                "--count",
+                "-l",
+                "--files-with-matches",
+                "--files",
+                "-m",
+                "--max-count",
+            ],
+        ) && !is_single_file_rg(t, cwd)
+    } else if t.starts_with("ls ") {
+        should_rewrite_large_ls(t, cwd)
+    } else {
+        t.starts_with("./gradlew ")
+            || t.starts_with("gradlew ")
+            || matches_subcmd(t, "docker", &["logs"])
+            || matches_subcmd(t, "bun", &["test"])
+            || t == "pytest"
+            || t.starts_with("pytest ")
+            || t.starts_with("phpstan ")
+            || t.starts_with("phpunit ")
+            || matches_subcmd(t, "ruff", &["check"])
+            || matches_subcmd(t, "gh", &["pr", "run", "issue"])
+    }
+}
+
+fn split_shell_words(cmd: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_word = false;
+    for ch in cmd.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                in_word = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            None => {
+                cur.push(ch);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    words
+}
+
+fn resolve_target_path(raw: &str, cwd: Option<&Path>) -> std::path::PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(base) = cwd {
+        base.join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Skip `rtk` rewrite when `rg` targets one explicit file (output is usually already tiny).
+fn is_single_file_rg(cmd: &str, cwd: Option<&Path>) -> bool {
+    let words = split_shell_words(cmd);
+    let mut i = 1usize;
+    let mut after_sep = false;
+    let mut has_explicit_pat = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    while i < words.len() {
+        let tok = words[i].as_str();
+        if !after_sep && tok == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if !after_sep && tok.starts_with('-') && tok != "-" {
+            if matches!(tok, "-e" | "--regexp" | "-f" | "--file") {
+                has_explicit_pat = true;
+                i += 2;
+                continue;
+            }
+            if matches!(
+                tok,
+                "-g" | "--glob"
+                    | "-t"
+                    | "--type"
+                    | "-T"
+                    | "--type-not"
+                    | "-A"
+                    | "-B"
+                    | "-C"
+                    | "-m"
+                    | "--max-count"
+                    | "--max-depth"
+            ) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        positionals.push(tok);
+        i += 1;
+    }
+    let min_pos = if has_explicit_pat { 1 } else { 2 };
+    if positionals.len() < min_pos {
+        return false;
+    }
+    let Some(last) = positionals.last() else {
+        return false;
+    };
+    resolve_target_path(last, cwd).is_file()
+}
+
+/// Rewrite `ls -l/-la/-al/-lh/-lah` only when the target directory holds >25 entries.
+fn should_rewrite_large_ls(cmd: &str, cwd: Option<&Path>) -> bool {
+    let words = split_shell_words(cmd);
+    let mut has_long = false;
+    let mut target: Option<&str> = None;
+    for tok in words.iter().skip(1) {
+        if tok.starts_with('-') && !tok.starts_with("--") && tok.len() > 1 {
+            if tok[1..].contains('l') {
+                has_long = true;
+            }
+        } else if target.is_none() && !tok.starts_with("--") {
+            target = Some(tok.as_str());
+        }
+    }
+    if !has_long {
+        return false;
+    }
+    let dir = resolve_target_path(target.unwrap_or("."), cwd);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.take(LARGE_DIR_LS_THRESHOLD + 1).count() > LARGE_DIR_LS_THRESHOLD
+}
+
+fn matches_subcmd(cmd: &str, bin: &str, subs: &[&str]) -> bool {
+    let mut parts = cmd.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    first == bin && subs.contains(&second)
+}
+
+fn has_any_token(cmd: &str, flags: &[&str]) -> bool {
+    cmd.split_whitespace().any(|tok| {
+        flags.iter().any(|f| {
+            tok == *f
+                || (f.starts_with("--") && tok.starts_with(&format!("{f}=")))
+                || (*f == "-m" && tok.starts_with("-m") && tok.len() > 2)
+        })
+    })
+}
+
+fn has_small_git_limit(cmd: &str) -> bool {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    for (i, tok) in parts.iter().enumerate() {
+        if let Some(n_str) = tok.strip_prefix("-n") {
+            let num = if n_str.is_empty() {
+                parts.get(i + 1).copied()
+            } else {
+                Some(n_str)
+            };
+            if let Some(n) = num.and_then(|s| s.parse::<usize>().ok()) {
+                if n <= 10 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_step_output_log(target: &str) -> bool {
+    let norm = target.replace('\\', "/");
+    norm.contains("/.system_generated/steps/") && norm.ends_with("/output.txt")
+}
+
+fn is_exempt_from_read_guard(target: &str) -> bool {
+    let fname = Path::new(target)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if matches!(fname, "SKILL.md" | "AGENTS.md" | "GEMINI.md") || fname.starts_with(".env") {
+        return true;
+    }
+    let low = fname.to_ascii_lowercase();
+    for ext in [
+        ".rs", ".php", ".phtml", ".c", ".h", ".cc", ".cpp", ".hpp", ".go", ".js", ".ts", ".jsx",
+        ".tsx", ".py", ".kt", ".java", ".css", ".scss",
+    ] {
+        if low.ends_with(ext) {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_compact_map_hint(path: &Path) -> String {
+    let Ok(content) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lang = detect_lang(path);
+    let syms = extract_symbols(&content, lang, None);
+    if syms.is_empty() {
+        return format!("({} lines)", content.lines().count());
+    }
+    let mut out = format!("Symbol map ({} lines):\n", content.lines().count());
+    for (ln, indent, sig) in syms {
+        let pad = if indent > 0 { "  " } else { "" };
+        let entry = format!("L{ln}: {pad}{sig}\n");
+        if out.len() + entry.len() > MAX_MAP_HINT_BYTES {
+            out.push_str("... [run zing map for more]");
+            break;
+        }
+        out.push_str(&entry);
+    }
+    out
+}
+
+fn state_path(fields: &[(String, JsonVal)], name: &str) -> Option<std::path::PathBuf> {
+    if let Some(art) = get_str(fields, "artifactDirectoryPath").filter(|s| !s.is_empty()) {
+        return Some(Path::new(art).join("scratch").join(name));
+    }
+    let cid = get_str(fields, "conversationId").unwrap_or("default");
+    let short: String = cid.chars().take(8).collect();
+    Some(env::temp_dir().join(format!("{name}_{short}")))
+}
+
+fn get_field<'a>(fields: &'a [(String, JsonVal)], key: &str) -> Option<&'a JsonVal> {
+    fields
+        .iter()
+        .find_map(|(k, v)| if k == key { Some(v) } else { None })
+}
+
+fn get_str<'a>(fields: &'a [(String, JsonVal)], key: &str) -> Option<&'a str> {
+    match get_field(fields, key)? {
+        JsonVal::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_path_invocation_num_gate() {
+        assert!(is_turn_start_invocation(
+            br#"{"invocationNum":0,"conversationId":"a"}"#
+        ));
+        assert!(is_turn_start_invocation(br#"{"invocationNum": 0}"#));
+        assert!(!is_turn_start_invocation(br#"{"invocationNum":1}"#));
+        assert!(!is_turn_start_invocation(br#"{"invocationNum":12}"#));
+        assert!(is_turn_start_invocation(br#"{"conversationId":"a"}"#));
+    }
+
+    #[test]
+    fn rtk_allowlist_positives_and_negatives() {
+        // Positives (inherently noisy single commands + safe && chains)
+        assert_eq!(
+            maybe_rewrite_rtk("cargo test").as_deref(),
+            Some("rtk cargo test")
+        );
+        assert_eq!(
+            maybe_rewrite_rtk("cargo check --workspace").as_deref(),
+            Some("rtk cargo check --workspace")
+        );
+        assert_eq!(
+            maybe_rewrite_rtk("git diff HEAD~1").as_deref(),
+            Some("rtk git diff HEAD~1")
+        );
+        assert_eq!(
+            maybe_rewrite_rtk("rg foo src/").as_deref(),
+            Some("rtk rg foo src/")
+        );
+        assert_eq!(
+            maybe_rewrite_rtk("./gradlew assembleDebug").as_deref(),
+            Some("rtk ./gradlew assembleDebug")
+        );
+        assert_eq!(
+            maybe_rewrite_rtk("docker logs mybox").as_deref(),
+            Some("rtk docker logs mybox")
+        );
+        assert_eq!(
+            maybe_rewrite_rtk("bun test").as_deref(),
+            Some("rtk bun test")
+        );
+        assert_eq!(
+            maybe_rewrite_rtk("cargo test && cargo build --release").as_deref(),
+            Some("rtk cargo test && rtk cargo build --release")
+        );
+        assert_eq!(
+            maybe_rewrite_rtk("cargo test && ls -lh target/release/app").as_deref(),
+            Some("rtk cargo test && ls -lh target/release/app")
+        );
+        assert_eq!(
+            maybe_rewrite_rtk("cargo test && cargo build --release && cargo clippy").as_deref(),
+            Some("rtk cargo test && rtk cargo build --release && rtk cargo clippy")
+        );
+
+        // Negatives (tiny outputs, pipes, redirects, ||, ;, SSH, already wrapped)
+        assert!(maybe_rewrite_rtk("git status").is_none());
+        assert!(maybe_rewrite_rtk("git status && ls").is_none());
+        assert!(maybe_rewrite_rtk("ls -la").is_none());
+        assert!(maybe_rewrite_rtk("php -l index.php").is_none());
+        assert!(maybe_rewrite_rtk("git diff --stat").is_none());
+        assert!(maybe_rewrite_rtk("git log -n 5 --oneline").is_none());
+        assert!(maybe_rewrite_rtk("rg -c foo src/").is_none());
+        assert!(maybe_rewrite_rtk("rg foo src/ | head -n 5").is_none());
+        assert!(maybe_rewrite_rtk("cargo test || true").is_none());
+        assert!(maybe_rewrite_rtk("cargo test; echo done").is_none());
+        assert!(maybe_rewrite_rtk("ssh host cargo test").is_none());
+        assert!(maybe_rewrite_rtk("rtk cargo test").is_none());
+        assert!(maybe_rewrite_rtk("zing check 'cargo test'").is_none());
+        assert!(maybe_rewrite_rtk("cargo test --message-format=short").is_none());
+        assert!(maybe_rewrite_rtk("cargo test --quiet").is_none());
+        assert!(maybe_rewrite_rtk("cargo build -q --release").is_none());
+        // 6-segment && chain allowed; 7-segment rejected
+        assert_eq!(
+            maybe_rewrite_rtk("echo 1 && echo 2 && echo 3 && echo 4 && echo 5 && cargo test")
+                .as_deref(),
+            Some("echo 1 && echo 2 && echo 3 && echo 4 && echo 5 && rtk cargo test")
+        );
+        assert!(maybe_rewrite_rtk(
+            "echo 1 && echo 2 && echo 3 && echo 4 && echo 5 && echo 6 && cargo test"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn rtk_skips_single_file_rg_and_rewrites_only_large_ls() {
+        let tmp = env::temp_dir().join("zing-hook-rg-ls-test");
+        let _ = fs::remove_dir_all(&tmp);
+        let small = tmp.join("small");
+        let large = tmp.join("large");
+        fs::create_dir_all(&small).unwrap();
+        fs::create_dir_all(&large).unwrap();
+        let file = small.join("one.rs");
+        fs::write(&file, "fn x() {}\n").unwrap();
+        for idx in 0..27 {
+            fs::write(large.join(format!("f{idx}.txt")), "x").unwrap();
+        }
+
+        assert!(maybe_rewrite_rtk(&format!("rg fn {}", file.display())).is_none());
+        assert!(maybe_rewrite_rtk(&format!("rg -e fn {}", file.display())).is_none());
+        assert_eq!(
+            maybe_rewrite_rtk(&format!("rg fn {}", small.display())).as_deref(),
+            Some(format!("rtk rg fn {}", small.display()).as_str())
+        );
+        assert!(maybe_rewrite_rtk(&format!("ls -la {}", small.display())).is_none());
+        assert_eq!(
+            maybe_rewrite_rtk(&format!("ls -la {}", large.display())).as_deref(),
+            Some(format!("rtk ls -la {}", large.display()).as_str())
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn context_gauge_debounces_and_resets_cleanly() {
+        let tmp = env::temp_dir().join("zing-hook-ctx-test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let tr = tmp.join("transcript.jsonl");
+        let write_tr = |inp: u64, cache: u64| {
+            fs::write(
+                &tr,
+                format!("{{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":{inp},\"cache_read_tokens\":{cache}}}\n"),
+            )
+            .unwrap();
+        };
+
+        let make_payload = |inv: u32| {
+            format!(
+                "{{\"hookEventName\":\"PreInvocation\",\"invocationNum\":{inv},\"transcriptPath\":\"{}\",\"artifactDirectoryPath\":\"{}\"}}",
+                tr.display(),
+                tmp.display()
+            )
+        };
+
+        write_tr(50_000, 80_000); // 130k -> bucket 1
+        assert_eq!(handle_pre_invocation(make_payload(2).as_bytes()), "{}");
+        let first = handle_pre_invocation(make_payload(0).as_bytes());
+        assert!(first.contains("\"systemMessage\":\"\""));
+        assert!(first.contains("user_markdown"));
+        assert!(first.contains("130k"));
+        // Repeated turn in same bucket -> silent
+        assert_eq!(handle_pre_invocation(make_payload(0).as_bytes()), "{}");
+
+        // Jump to 210k -> bucket 2
+        write_tr(10_000, 200_000);
+        let second = handle_pre_invocation(make_payload(0).as_bytes());
+        assert!(second.contains("210k"));
+
+        // After /compact down to 40k -> resets state cleanly
+        write_tr(40_000, 0);
+        assert_eq!(handle_pre_invocation(make_payload(0).as_bytes()), "{}");
+        write_tr(125_000, 0);
+        assert!(handle_pre_invocation(make_payload(0).as_bytes()).contains("125k"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_guard_denies_once_then_allows_large_code_file() {
+        let tmp = env::temp_dir().join("zing-hook-read-test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let big = tmp.join("big.rs");
+        let mut content = String::new();
+        for idx in 0..800 {
+            content.push_str(&format!("pub fn func_{idx}() -> usize {{ {idx} }}\n"));
+        }
+        assert!(content.len() > 24 * 1024 && content.len() < 35 * 1024);
+        fs::write(&big, content).unwrap();
+
+        let payload = format!(
+            "{{\"toolCall\":{{\"name\":\"read_file\",\"args\":{{\"Path\":\"{}\"}}}},\"artifactDirectoryPath\":\"{}\"}}",
+            big.display(),
+            tmp.display()
+        );
+        let first = handle_pre_tool_use(payload.as_bytes());
+        assert!(first.contains("\"decision\":\"deny\""));
+        assert!(first.contains(">24 KB"));
+        assert!(first.contains("Symbol map"));
+        let second = handle_pre_tool_use(payload.as_bytes());
+        assert_eq!(second, "{\"decision\":\"allow\"}");
+
+        let bounded = format!(
+            "{{\"toolCall\":{{\"name\":\"read_file\",\"args\":{{\"Path\":\"{}\",\"StartLine\":1,\"EndLine\":50}}}},\"artifactDirectoryPath\":\"{}\"}}",
+            big.display(),
+            tmp.display()
+        );
+        assert_eq!(
+            handle_pre_tool_use(bounded.as_bytes()),
+            "{\"decision\":\"allow\"}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_guard_catches_large_step_output_log_once() {
+        let tmp = env::temp_dir().join("zing-hook-steplog-test");
+        let _ = fs::remove_dir_all(&tmp);
+        let step_dir = tmp.join(".system_generated/steps/1");
+        fs::create_dir_all(&step_dir).unwrap();
+        let log = step_dir.join("output.txt");
+        fs::write(&log, "x".repeat(21 * 1024)).unwrap();
+
+        let payload = format!(
+            "{{\"toolCall\":{{\"name\":\"read_file\",\"args\":{{\"Path\":\"{}\"}}}},\"artifactDirectoryPath\":\"{}\"}}",
+            log.display(),
+            tmp.display()
+        );
+        let first = handle_pre_tool_use(payload.as_bytes());
+        assert!(first.contains("\"decision\":\"deny\""));
+        assert!(first.contains(">20 KB"));
+        assert_eq!(
+            handle_pre_tool_use(payload.as_bytes()),
+            "{\"decision\":\"allow\"}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn global_disable_switch_bypasses_all_hooks() {
+        assert_eq!(
+            disabled_response("pre-tool-use", Some("1")),
+            Some("{\"decision\":\"allow\"}")
+        );
+        assert_eq!(disabled_response("session-start", Some("1")), Some("{}"));
+        assert_eq!(disabled_response("pre-invocation", Some("1")), Some("{}"));
+        assert_eq!(disabled_response("pre-tool-use", None), None);
+        assert_eq!(disabled_response("pre-tool-use", Some("0")), None);
+    }
+}

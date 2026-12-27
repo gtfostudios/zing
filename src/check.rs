@@ -2,6 +2,9 @@
 // collapses passing test suites & build progress, and deduplicates repeated diagnostics).
 
 use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Instant;
@@ -147,14 +150,11 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     }
 
-    // 3. Enforce hard UTF-8 byte ceiling across total output
+    // 3. Enforce hard UTF-8 byte ceiling across total output using empirically validated 50/50 head+tail split
     if out.len() > max_bytes {
-        let mut cut = max_bytes.saturating_sub(24);
-        while cut > 0 && !out.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.truncate(cut);
-        out.push_str("\n... [output capped]\n");
+        let spill = env::temp_dir().join(format!("zing-check-{}.log", std::process::id()));
+        let spill_ref = fs::write(&spill, &out).ok().map(|()| spill.as_path());
+        out = truncate_head_tail_utf8(&out, max_bytes, 50, spill_ref);
     }
 
     print!("{out}");
@@ -163,6 +163,55 @@ pub fn run(args: &[String]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// Truncate UTF-8 text keeping `head_pct` at the start and the remainder at the end.
+/// Writes no files itself; when `spill_path` is provided, includes it in the middle marker.
+pub(crate) fn truncate_head_tail_utf8(
+    s: &str,
+    max_bytes: usize,
+    head_pct: usize,
+    spill_path: Option<&Path>,
+) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let total_lines = s.lines().count();
+    let pct = head_pct.min(100);
+    let spill_note = spill_path
+        .map(|p| format!("; full log: {}", p.display()))
+        .unwrap_or_default();
+    let est_marker = format!(
+        "\n... [{}B / {total_lines}L truncated{spill_note}] ...\n",
+        s.len()
+    );
+    let Some(avail) = max_bytes.checked_sub(est_marker.len()) else {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_string();
+    };
+    let head_budget = (avail * pct) / 100;
+    let tail_budget = avail - head_budget;
+
+    let mut head_end = head_budget.min(s.len());
+    while head_end > 0 && !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = s.len().saturating_sub(tail_budget).max(head_end);
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+
+    let omitted_bytes = tail_start.saturating_sub(head_end);
+    let omitted_lines = s[head_end..tail_start].lines().count();
+    let marker = format!("\n... [{omitted_bytes}B / {omitted_lines}L truncated{spill_note}] ...\n");
+    let mut out = String::with_capacity(head_end + marker.len() + (s.len() - tail_start));
+    out.push_str(&s[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&s[tail_start..]);
+    out
 }
 
 /// Strip ANSI CSI/OSC escape codes and resolve `\r` terminal spinner overwrites.
@@ -415,5 +464,26 @@ assertion `left == right` failed
         assert!(folded.contains("panicked at src/lib.rs:42:5:"));
         assert!(folded.contains("assertion `left == right` failed"));
         assert!(folded.contains("(folded 3 passing/progress lines)"));
+    }
+
+    #[test]
+    fn truncates_head_tail_utf8_safely_and_preserves_final_error() {
+        let mut raw = String::from("HEADER_LINE_0\n");
+        for i in 0..40 {
+            raw.push_str(&format!("middle box ─🚀 line {i}\n"));
+        }
+        raw.push_str("error[E0308]: final root cause at src/main.rs:99:5\n");
+
+        let spill = env::temp_dir().join("zing-check-trunc-test.log");
+        fs::write(&spill, &raw).unwrap();
+        let trunc = truncate_head_tail_utf8(&raw, 420, 50, Some(&spill));
+        let disk = fs::read_to_string(&spill).unwrap();
+        let _ = fs::remove_file(&spill);
+
+        assert_eq!(disk, raw);
+        assert!(trunc.len() <= 440);
+        assert!(trunc.contains("HEADER_LINE_0"));
+        assert!(trunc.contains("error[E0308]: final root cause at src/main.rs:99:5"));
+        assert!(trunc.contains("zing-check-trunc-test.log"));
     }
 }

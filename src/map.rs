@@ -1,14 +1,17 @@
 use std::fs;
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-const DEFAULT_MAX_BYTES: usize = 4096;
-const MAX_SIG_CHARS: usize = 120;
+const DEFAULT_MAX_BYTES: usize = 2400;
+const MAX_SIG_CHARS: usize = 88;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lang {
     Php,
     Rust,
+    Go,
+    CCpp,
     JsTs,
     KotlinJava,
     Python,
@@ -28,6 +31,8 @@ pub(crate) fn detect_lang(path: &Path) -> Lang {
     {
         Some("php" | "phtml") => Lang::Php,
         Some("rs") => Lang::Rust,
+        Some("go") => Lang::Go,
+        Some("c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx") => Lang::CCpp,
         Some("js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs") => Lang::JsTs,
         Some("kt" | "kts" | "java") => Lang::KotlinJava,
         Some("py") => Lang::Python,
@@ -40,7 +45,8 @@ pub(crate) fn detect_lang(path: &Path) -> Lang {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
-    let mut grep: Option<String> = None;
+    let mut grep_terms: Vec<String> = Vec::new();
+    let mut show_range = false;
     let mut max_bytes = DEFAULT_MAX_BYTES;
     let mut files: Vec<String> = Vec::new();
 
@@ -50,12 +56,13 @@ pub fn run(args: &[String]) -> ExitCode {
             "--grep" | "-g" => {
                 i += 1;
                 if let Some(val) = args.get(i) {
-                    grep = Some(val.to_ascii_lowercase());
+                    grep_terms.push(val.to_string());
                 } else {
                     eprintln!("zing map: --grep requires a value");
                     return ExitCode::from(2);
                 }
             }
+            "--range" => show_range = true,
             "--max-bytes" => {
                 i += 1;
                 if let Some(val) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
@@ -66,7 +73,9 @@ pub fn run(args: &[String]) -> ExitCode {
                 }
             }
             "-h" | "--help" => {
-                eprintln!("Usage: zing map [--grep <substr>] [--max-bytes <N>] <file...>");
+                eprintln!(
+                    "Usage: zing map [--grep <a|b>...] [--range] [--max-bytes <N>] <file...>"
+                );
                 return ExitCode::SUCCESS;
             }
             other => files.push(other.to_string()),
@@ -78,6 +87,12 @@ pub fn run(args: &[String]) -> ExitCode {
         eprintln!("zing map: specify at least one file");
         return ExitCode::from(2);
     }
+
+    let raw_grep = if grep_terms.is_empty() {
+        None
+    } else {
+        Some(grep_terms.join("|"))
+    };
 
     let mut out = String::new();
     let mut any_err = false;
@@ -98,18 +113,29 @@ pub fn run(args: &[String]) -> ExitCode {
                 if truncated {
                     break;
                 }
-                let symbols = extract_symbols(&content, lang, grep.as_deref());
+                let symbols = extract_symbols(&content, lang, raw_grep.as_deref());
                 if symbols.is_empty() {
-                    append_capped(
-                        &mut out,
-                        "  (no symbols matched)\n",
-                        max_bytes,
-                        &mut truncated,
-                    );
+                    let miss_msg = if let Some(pat) = raw_grep.as_deref() {
+                        format!(
+                            "  (no symbols matched '{pat}'; try 'rg -n' for body/constant matches or omit --grep)\n"
+                        )
+                    } else {
+                        "  (no symbols matched)\n".to_string()
+                    };
+                    append_capped(&mut out, &miss_msg, max_bytes, &mut truncated);
                 } else {
                     for (line_no, indent, sig) in symbols {
                         let pad = if indent > 0 { "  " } else { "" };
-                        let entry = format!("L{line_no}: {pad}{sig}\n");
+                        let entry = if show_range {
+                            let end_line = find_block_end(&content, lang, line_no);
+                            if end_line > line_no {
+                                format!("L{line_no}-L{end_line}: {pad}{sig}\n")
+                            } else {
+                                format!("L{line_no}: {pad}{sig}\n")
+                            }
+                        } else {
+                            format!("L{line_no}: {pad}{sig}\n")
+                        };
                         if !append_capped(&mut out, &entry, max_bytes, &mut truncated) {
                             break;
                         }
@@ -128,12 +154,167 @@ pub fn run(args: &[String]) -> ExitCode {
         out.push_str("... [truncated; pass --grep <term> or --max-bytes <N>]\n");
     }
 
-    print!("{out}");
+    let stdout = io::stdout();
+    let mut w = BufWriter::new(stdout.lock());
+    let _ = w.write_all(out.as_bytes());
+    let _ = w.flush();
     if any_err {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// Find the 1-indexed closing line for a symbol starting at `start_line` using
+/// brace balancing for C-like languages or indentation depth for Python/Shell/Markdown.
+pub(crate) fn find_block_end(content: &str, lang: Lang, start_line: usize) -> usize {
+    let lines: Vec<&str> = content.lines().collect();
+    if start_line == 0 || start_line > lines.len() {
+        return start_line;
+    }
+    let start_idx = start_line - 1;
+
+    if matches!(lang, Lang::Python) {
+        let base_indent =
+            lines[start_idx].len() - lines[start_idx].trim_start_matches([' ', '\t']).len();
+        let mut last_non_empty = start_line;
+        for (offset, line) in lines[start_idx + 1..].iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+            if indent <= base_indent {
+                break;
+            }
+            last_non_empty = start_idx + 1 + offset + 1;
+        }
+        return last_non_empty;
+    }
+
+    if matches!(lang, Lang::Markdown) {
+        let hdr_level = lines[start_idx].bytes().take_while(|&b| b == b'#').count();
+        for (offset, line) in lines[start_idx + 1..].iter().enumerate() {
+            if line.starts_with('#') {
+                let lvl = line.bytes().take_while(|&b| b == b'#').count();
+                if lvl <= hdr_level {
+                    return start_idx + offset + 1;
+                }
+            }
+        }
+        return lines.len();
+    }
+
+    if !matches!(
+        lang,
+        Lang::Php
+            | Lang::Rust
+            | Lang::Go
+            | Lang::CCpp
+            | Lang::JsTs
+            | Lang::KotlinJava
+            | Lang::Css
+            | Lang::Shell
+            | Lang::Generic
+    ) {
+        return start_line;
+    }
+
+    let mut depth: i32 = 0;
+    let mut saw_open = false;
+    let mut in_block_comment = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for (offset, line) in lines[start_idx..].iter().enumerate() {
+        let cur_line_no = start_line + offset;
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_block_comment {
+                if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if in_single {
+                if b == b'\\' {
+                    escaped = true;
+                } else if b == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_double {
+                if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                break;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if b == b'#' && lang == Lang::Shell {
+                break;
+            }
+            match b {
+                b'\'' if lang == Lang::Rust => {
+                    // Skip Rust lifetimes ('a, 'static) cleanly; only consume char literals ('x' or '\n')
+                    if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                        i += 3;
+                        continue;
+                    } else if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\''
+                    {
+                        i += 4;
+                        continue;
+                    }
+                }
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'{' => {
+                    depth += 1;
+                    saw_open = true;
+                }
+                b'}' => {
+                    if saw_open {
+                        depth -= 1;
+                        if depth == 0 {
+                            return cur_line_no;
+                        }
+                    }
+                }
+                b';' if !saw_open => {
+                    return cur_line_no;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        // Avoid runaway scans on malformed/declaration-only headers without braces
+        if !saw_open && offset >= 8 {
+            return start_line;
+        }
+    }
+    lines.len()
 }
 
 fn append_capped(out: &mut String, chunk: &str, max_bytes: usize, truncated: &mut bool) -> bool {
@@ -164,6 +345,15 @@ pub(crate) fn extract_symbols(
     lang: Lang,
     grep: Option<&str>,
 ) -> Vec<(usize, usize, String)> {
+    let grep_terms: Vec<String> = grep
+        .map(|raw| {
+            raw.split('|')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let include_macros = !grep_terms.is_empty();
     let mut results = Vec::new();
     let mut in_block_comment = false;
 
@@ -177,7 +367,13 @@ pub(crate) fn extract_symbols(
         // Basic /* ... */ comment skipping for C-like languages
         if matches!(
             lang,
-            Lang::Php | Lang::Rust | Lang::JsTs | Lang::KotlinJava | Lang::Css
+            Lang::Php
+                | Lang::Rust
+                | Lang::Go
+                | Lang::CCpp
+                | Lang::JsTs
+                | Lang::KotlinJava
+                | Lang::Css
         ) {
             if in_block_comment {
                 if trimmed.contains("*/") {
@@ -200,6 +396,8 @@ pub(crate) fn extract_symbols(
         let matched = match lang {
             Lang::Php => match_php(trimmed),
             Lang::Rust => match_rust(trimmed),
+            Lang::Go => match_go(trimmed, leading_spaces),
+            Lang::CCpp => match_c_cpp(trimmed, leading_spaces, include_macros),
             Lang::JsTs => match_js_ts(trimmed, leading_spaces),
             Lang::KotlinJava => match_kotlin_java(trimmed),
             Lang::Python => match_python(trimmed),
@@ -212,8 +410,9 @@ pub(crate) fn extract_symbols(
 
         if matched {
             let sig = clean_sig(trimmed);
-            if let Some(needle) = grep {
-                if !sig.to_ascii_lowercase().contains(needle) {
+            if !grep_terms.is_empty() {
+                let sig_low = sig.to_ascii_lowercase();
+                if !grep_terms.iter().any(|t| sig_low.contains(t.as_str())) {
                     continue;
                 }
             }
@@ -309,6 +508,109 @@ fn match_rust(t: &str) -> bool {
         || starts_with_word(core, "type")
         || (starts_with_word(s, "const") && s.contains(':'))
         || (starts_with_word(s, "static") && s.contains(':'))
+}
+
+fn match_go(t: &str, indent: usize) -> bool {
+    if starts_with_word(t, "package") || starts_with_word(t, "func") || starts_with_word(t, "type")
+    {
+        return true;
+    }
+    if indent == 0 && (starts_with_word(t, "const") || starts_with_word(t, "var")) {
+        return t.contains('(') || t.contains('=');
+    }
+    false
+}
+
+fn match_c_cpp(t: &str, indent: usize, include_macros: bool) -> bool {
+    if t.starts_with('#') {
+        if !include_macros {
+            return false;
+        }
+        if let Some(rest) = t.strip_prefix("#define ") {
+            let sym = rest.split([' ', '\t', '(']).next().unwrap_or("");
+            return !sym.is_empty()
+                && (rest.starts_with(&format!("{sym}("))
+                    || sym
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'));
+        }
+        return false;
+    }
+    if starts_with_word(t, "namespace")
+        || starts_with_word(t, "class")
+        || starts_with_word(t, "struct")
+        || starts_with_word(t, "enum")
+        || starts_with_word(t, "union")
+        || starts_with_word(t, "template")
+    {
+        return !t.ends_with(';');
+    }
+    // C/C++ function definition/declaration heuristic (avoids control-flow statements)
+    if t.contains('(')
+        && !t.starts_with(['.', '?', ':', '=', ',', '{', '}'])
+        && !t.ends_with(';')
+        && (indent == 0 || t.contains("::") || t.ends_with('{'))
+    {
+        let core = strip_modifiers(
+            t,
+            &[
+                "static",
+                "inline",
+                "extern",
+                "virtual",
+                "constexpr",
+                "consteval",
+                "const",
+                "volatile",
+                "unsigned",
+                "signed",
+                "struct",
+                "enum",
+                "class",
+                "friend",
+                "explicit",
+                "CURL_EXTERN",
+            ],
+        );
+        let first = core.split(['(', ' ', '\t', '<', '*']).next().unwrap_or("");
+        if matches!(
+            first,
+            "if" | "for"
+                | "while"
+                | "switch"
+                | "catch"
+                | "return"
+                | "else"
+                | "do"
+                | "sizeof"
+                | "typedef"
+        ) {
+            return false;
+        }
+        // Require `ret_type name(` or C++ `Class::Method(` or constructor/destructor
+        let before_paren = core.split('(').next().unwrap_or("").trim();
+        if before_paren.is_empty() || before_paren.contains('=') {
+            return false;
+        }
+        let tokens: Vec<&str> = before_paren.split_whitespace().collect();
+        let last = tokens.last().unwrap_or(&"").trim_start_matches(['*', '&']);
+        let valid_name = !last.is_empty()
+            && last
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'~');
+        if valid_name
+            && (tokens.len() >= 2 || before_paren.contains("::") || last.starts_with('~'))
+            && (t.ends_with('{')
+                || (indent == 0
+                    && (t.ends_with(')')
+                        || t.ends_with("const")
+                        || t.ends_with("override")
+                        || t.ends_with(','))))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn match_js_ts(t: &str, indent: usize) -> bool {
@@ -502,5 +804,50 @@ impl Config {
         let py = "class Worker:\n    async def run(self):\n        pass\n";
         let psyms = extract_symbols(py, Lang::Python, None);
         assert_eq!(psyms.len(), 2);
+    }
+
+    #[test]
+    fn grep_supports_pipe_alternation() {
+        let src = r#"
+pub struct Config {
+    pub port: u16,
+}
+
+impl Config {
+    pub(crate) async fn load_auth() -> Self { todo!() }
+    fn other() {}
+}
+"#;
+        let both = extract_symbols(src, Lang::Rust, Some("load_auth|config"));
+        assert_eq!(both.len(), 3);
+        let trimmed = extract_symbols(src, Lang::Rust, Some("|auth|"));
+        assert_eq!(trimmed.len(), 1);
+        assert!(trimmed[0].2.contains("load_auth"));
+    }
+
+    #[test]
+    fn go_and_c_cpp_symbols_extracted() {
+        let go = "package detect\n\ntype Rule struct {\n  ID string\n}\n\nfunc (s *Scanner) Scan(data []byte) error {\n  return nil\n}\n";
+        let gsyms = extract_symbols(go, Lang::Go, None);
+        assert_eq!(gsyms.len(), 3);
+        assert!(gsyms[1].2.contains("type Rule struct"));
+        assert!(gsyms[2].2.contains("func (s *Scanner) Scan"));
+
+        let c = "#define MAX_BUF 4096\nstatic CURLcode transfer(struct Curl_easy *data)\n{\n  if(data) {\n    return 0;\n  }\n}\n";
+        let csyms = extract_symbols(c, Lang::CCpp, None);
+        assert!(!csyms.iter().any(|s| s.2.contains("#define MAX_BUF")));
+        assert!(csyms.iter().any(|s| s.2.contains("CURLcode transfer")));
+        let c_macro = extract_symbols(c, Lang::CCpp, Some("max_buf"));
+        assert_eq!(c_macro.len(), 1);
+        assert!(c_macro[0].2.contains("#define MAX_BUF"));
+
+        let cpp = "namespace ninja {\nstruct State {\n  int count;\n};\nclass Builder {\n  bool Build(const char *path) {\n    return true;\n  }\n};\n}\n";
+        let cppsyms = extract_symbols(cpp, Lang::CCpp, None);
+        assert!(cppsyms.iter().any(|s| s.2.contains("namespace ninja")));
+        assert!(cppsyms.iter().any(|s| s.2.contains("struct State")));
+        assert!(cppsyms.iter().any(|s| s.2.contains("class Builder")));
+        assert!(cppsyms
+            .iter()
+            .any(|s| s.2.contains("Build(const char *path)")));
     }
 }

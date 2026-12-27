@@ -5,13 +5,16 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::thread;
 
-const DEFAULT_MAX_HITS: usize = 60;
-const DEFAULT_MAX_BYTES: usize = 6144;
+const DEFAULT_MAX_HITS: usize = 40;
+const DEFAULT_MAX_BYTES: usize = 3200;
 const MAX_CALLER_HITS_PER_FILE: usize = 4;
+const MAX_CONTEXT_LINES: usize = 5;
 const SKIP_DIRS: &[&str] = &[
     ".git",
     "target",
@@ -50,6 +53,7 @@ impl ImpactBucket {
 
 #[derive(Debug, Clone)]
 struct ImpactHit {
+    abs_path: PathBuf,
     display_path: String,
     line: usize,
     snippet: String,
@@ -60,6 +64,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut also_dirs: Vec<PathBuf> = Vec::new();
     let mut max_hits = DEFAULT_MAX_HITS;
     let mut max_bytes = DEFAULT_MAX_BYTES;
+    let mut context_lines: usize = 0;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -92,9 +97,18 @@ pub fn run(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
+            "--context" | "-C" => {
+                i += 1;
+                if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                    context_lines = n.min(MAX_CONTEXT_LINES);
+                } else {
+                    eprintln!("zing impact: --context requires an integer");
+                    return ExitCode::from(2);
+                }
+            }
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: zing impact [--also <dir>...] [--max-hits <N>] [--max-bytes <N>] <symbol|route|table> [project_dir]"
+                    "Usage: zing impact [--also <dir>...] [-C|--context <0..5>] [--max-hits <N>] [--max-bytes <N>] <symbol|route|table> [project_dir]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -153,7 +167,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let multi_root = roots.len() > 1;
     let mut raw_hits: Vec<ImpactHit> = Vec::new();
     if multi_root {
-        let per_root: Vec<Vec<ImpactHit>> = std::thread::scope(|s| {
+        let per_root: Vec<Vec<ImpactHit>> = thread::scope(|s| {
             let handles: Vec<_> = roots
                 .iter()
                 .map(|root| {
@@ -183,7 +197,10 @@ pub fn run(args: &[String]) -> ExitCode {
         unique_files.insert(h.display_path.as_str());
     }
 
-    println!(
+    let stdout = io::stdout();
+    let mut w = BufWriter::new(stdout.lock());
+    let _ = writeln!(
+        w,
         "[zing impact] '{}' -> {} hit(s) across {} file(s) ({} root{})",
         query,
         total_hits,
@@ -193,6 +210,11 @@ pub fn run(args: &[String]) -> ExitCode {
     );
 
     if raw_hits.is_empty() {
+        let _ = writeln!(
+            w,
+            "  (no fixed-string hits; try 'rg -n' for regex patterns or broaden the query)"
+        );
+        let _ = w.flush();
         return ExitCode::SUCCESS;
     }
 
@@ -215,6 +237,7 @@ pub fn run(args: &[String]) -> ExitCode {
 
         let mut per_file_counts: BTreeMap<&str, usize> = BTreeMap::new();
         let mut suppressed_per_file: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut selected: Vec<&ImpactHit> = Vec::new();
 
         for h in list {
             if *bucket == ImpactBucket::Callers {
@@ -227,17 +250,57 @@ pub fn run(args: &[String]) -> ExitCode {
                 }
                 *c += 1;
             }
-            if printed_hits >= max_hits {
+            if printed_hits + selected.len() >= max_hits {
                 truncated = true;
-                break 'outer;
+                break;
             }
-            let line_str = format!("  {}:L{}  {}\n", h.display_path, h.line, h.snippet);
-            if out.len() + line_str.len() > max_bytes {
-                truncated = true;
-                break 'outer;
+            selected.push(h);
+        }
+
+        if context_lines > 0 {
+            // Preserve first-seen file order while merging overlapping context ranges per file
+            let mut file_order: Vec<&str> = Vec::new();
+            let mut by_file: BTreeMap<&str, (&PathBuf, Vec<usize>)> = BTreeMap::new();
+            for h in &selected {
+                if !by_file.contains_key(h.display_path.as_str()) {
+                    file_order.push(h.display_path.as_str());
+                }
+                by_file
+                    .entry(h.display_path.as_str())
+                    .or_insert_with(|| (&h.abs_path, Vec::new()))
+                    .1
+                    .push(h.line);
             }
-            out.push_str(&line_str);
-            printed_hits += 1;
+            for fp in file_order {
+                let Some((abs_path, lines_hit)) = by_file.get(fp) else {
+                    continue;
+                };
+                let Ok(content) = fs::read_to_string(abs_path) else {
+                    continue;
+                };
+                let block = format_context_block(fp, &content, lines_hit, context_lines);
+                if out.len() + block.len() > max_bytes {
+                    truncated = true;
+                    break 'outer;
+                }
+                out.push_str(&block);
+                printed_hits += lines_hit.len();
+            }
+        } else {
+            for h in &selected {
+                let line_str = format!("  {}:L{}  {}\n", h.display_path, h.line, h.snippet);
+                if out.len() + line_str.len() > max_bytes {
+                    truncated = true;
+                    break 'outer;
+                }
+                out.push_str(&line_str);
+                printed_hits += 1;
+            }
+        }
+
+        if printed_hits >= max_hits && selected.len() < list.len() {
+            truncated = true;
+            break 'outer;
         }
 
         for (fp, extra) in suppressed_per_file {
@@ -248,12 +311,14 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     }
 
-    print!("{out}");
+    let _ = w.write_all(out.as_bytes());
     if truncated {
-        println!(
+        let _ = writeln!(
+            w,
             "... [capped at {printed_hits}/{total_hits} hits; narrow query or pass --max-hits <N>]"
         );
     }
+    let _ = w.flush();
 
     ExitCode::SUCCESS
 }
@@ -344,9 +409,7 @@ fn search_root(root: &Path, query: &str, root_label: &str) -> Vec<ImpactHit> {
     if let Some(hits) = try_rg_search(root, query, root_label) {
         return hits;
     }
-    let mut hits = Vec::new();
-    walk_fallback(root, root, query, root_label, &mut hits);
-    hits
+    walk_fallback_parallel(root, query, root_label)
 }
 
 fn format_display_path(rel: &str, root_label: &str) -> String {
@@ -389,9 +452,6 @@ fn try_rg_search(root: &Path, query: &str, root_label: &str) -> Option<Vec<Impac
         .output()
         .ok()?;
 
-    // rg exits 0 on matches, 1 on zero matches, and 2 on partial I/O errors (e.g. an unreadable
-    // file like root-owned scripts) even when every readable source file was searched cleanly.
-    // Only fall back to walk_fallback if rg failed with a fatal CLI/path error and empty stdout.
     if out.status.code() == Some(2) && out.stdout.is_empty() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         if stderr.contains("unrecognized")
@@ -405,7 +465,6 @@ fn try_rg_search(root: &Path, query: &str, root_label: &str) -> Option<Vec<Impac
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut hits = Vec::new();
     for line in stdout.lines() {
-        // Format: ./path/to/file:123:snippet
         let Some((file_part, rest)) = line.split_once(':') else {
             continue;
         };
@@ -418,7 +477,9 @@ fn try_rg_search(root: &Path, query: &str, root_label: &str) -> Option<Vec<Impac
         let disp = format_display_path(file_part, root_label);
         let snip = compact_snippet(text_part);
         let bucket = classify_hit(&disp, &snip, query);
+        let abs_path = root.join(file_part.trim_start_matches("./"));
         hits.push(ImpactHit {
+            abs_path,
             display_path: disp,
             line: line_no,
             snippet: snip,
@@ -428,19 +489,10 @@ fn try_rg_search(root: &Path, query: &str, root_label: &str) -> Option<Vec<Impac
     Some(hits)
 }
 
-fn walk_fallback(
-    root: &Path,
-    dir: &Path,
-    query: &str,
-    root_label: &str,
-    hits: &mut Vec<ImpactHit>,
-) {
+fn collect_candidate_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let case_sensitive = query.chars().any(|c| c.is_ascii_uppercase());
-    let q_lower = query.to_ascii_lowercase();
-
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
     for p in paths {
@@ -454,45 +506,198 @@ fn walk_fallback(
             {
                 continue;
             }
-            walk_fallback(root, &p, query, root_label, hits);
-        } else if p.is_file() {
-            if name.ends_with(".min.js") || name == "output.css" {
-                continue;
+            collect_candidate_files(root, &p, out);
+        } else if p.is_file() && !name.ends_with(".min.js") && name != "output.css" {
+            out.push(p);
+        }
+    }
+}
+
+/// Zero-allocation ASCII byte search with first+last-byte prefiltering (avoids full slice compares on misses).
+fn contains_bytes(haystack: &[u8], needle: &[u8], case_sensitive: bool) -> bool {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let last_idx = nlen - 1;
+    let limit = haystack.len() - nlen;
+    if case_sensitive {
+        let first = needle[0];
+        let last = needle[last_idx];
+        if nlen == 1 {
+            return haystack.contains(&first);
+        }
+        for i in 0..=limit {
+            if haystack[i] == first
+                && haystack[i + last_idx] == last
+                && haystack[i + 1..i + last_idx] == needle[1..last_idx]
+            {
+                return true;
             }
-            let Ok(meta) = p.metadata() else {
-                continue;
-            };
-            if meta.len() > 2_000_000 {
-                continue;
-            }
-            let Ok(content) = fs::read_to_string(&p) else {
-                continue;
-            };
-            let rel = p
-                .strip_prefix(root)
-                .unwrap_or(&p)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let disp = format_display_path(&rel, root_label);
-            for (idx, ln) in content.lines().enumerate() {
-                let matched = if case_sensitive {
-                    ln.contains(query)
-                } else {
-                    ln.to_ascii_lowercase().contains(&q_lower)
-                };
-                if matched {
-                    let snip = compact_snippet(ln);
-                    let bucket = classify_hit(&disp, &snip, query);
-                    hits.push(ImpactHit {
-                        display_path: disp.clone(),
-                        line: idx + 1,
-                        snippet: snip,
-                        bucket,
-                    });
-                }
+        }
+        return false;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    let last = needle[last_idx].to_ascii_lowercase();
+    if nlen == 1 {
+        return haystack.iter().any(|b| b.to_ascii_lowercase() == first);
+    }
+    for i in 0..=limit {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i + last_idx].to_ascii_lowercase() == last
+            && haystack[i + 1..i + last_idx].eq_ignore_ascii_case(&needle[1..last_idx])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn walk_fallback_parallel(root: &Path, query: &str, root_label: &str) -> Vec<ImpactHit> {
+    let mut files = Vec::new();
+    collect_candidate_files(root, root, &mut files);
+    if files.is_empty() {
+        return Vec::new();
+    }
+
+    let case_sensitive = query.bytes().any(|b| b.is_ascii_uppercase());
+    let needle = query.as_bytes();
+    let workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(files.len())
+        .clamp(1, 8);
+
+    if workers == 1 || files.len() < 16 {
+        return scan_file_slice(root, &files, query, needle, case_sensitive, root_label);
+    }
+
+    let chunk_size = files.len().div_ceil(workers);
+    let mut hits = Vec::new();
+    let per_worker: Vec<Vec<ImpactHit>> = thread::scope(|s| {
+        let handles: Vec<_> = files
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    scan_file_slice(root, chunk, query, needle, case_sensitive, root_label)
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for w_hits in per_worker {
+        hits.extend(w_hits);
+    }
+    hits
+}
+
+fn scan_file_slice(
+    root: &Path,
+    files: &[PathBuf],
+    query: &str,
+    needle: &[u8],
+    case_sensitive: bool,
+    root_label: &str,
+) -> Vec<ImpactHit> {
+    let mut hits = Vec::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+
+    for p in files {
+        let Ok(meta) = p.metadata() else {
+            continue;
+        };
+        if meta.len() > 2_000_000 {
+            continue;
+        }
+        let Ok(mut f) = File::open(p) else {
+            continue;
+        };
+        buf.clear();
+        if f.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        // Fast whole-file skip before splitting into lines
+        if !contains_bytes(&buf, needle, case_sensitive) {
+            continue;
+        }
+        // Skip binary files containing NUL in first 512 bytes
+        if buf.iter().take(512).any(|&b| b == 0) {
+            continue;
+        }
+        let rel = p
+            .strip_prefix(root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let disp = format_display_path(&rel, root_label);
+        for (idx, line_bytes) in buf.split(|&b| b == b'\n').enumerate() {
+            if contains_bytes(line_bytes, needle, case_sensitive) {
+                let line_str = String::from_utf8_lossy(line_bytes);
+                let snip = compact_snippet(&line_str);
+                let bucket = classify_hit(&disp, &snip, query);
+                hits.push(ImpactHit {
+                    abs_path: p.clone(),
+                    display_path: disp.clone(),
+                    line: idx + 1,
+                    snippet: snip,
+                    bucket,
+                });
             }
         }
     }
+    hits
+}
+
+fn merge_context_ranges(
+    hit_lines: &[usize],
+    ctx: usize,
+    total_lines: usize,
+) -> Vec<(usize, usize)> {
+    if hit_lines.is_empty() || total_lines == 0 {
+        return Vec::new();
+    }
+    let mut ranges: Vec<(usize, usize)> = hit_lines
+        .iter()
+        .map(|&ln| {
+            let s = ln.saturating_sub(ctx).max(1);
+            let e = ln.saturating_add(ctx).min(total_lines);
+            (s, e.max(s))
+        })
+        .collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1.saturating_add(1) {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+/// Emits verbatim un-trimmed surrounding lines so edit_file targets match indentation directly.
+fn format_context_block(
+    display_path: &str,
+    content: &str,
+    hit_lines: &[usize],
+    ctx: usize,
+) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let merged = merge_context_ranges(hit_lines, ctx, lines.len());
+    let mut out = String::new();
+    for (start, end) in merged {
+        out.push_str(&format!("  {display_path}:L{start}-L{end}\n"));
+        for ln in start..=end {
+            out.push_str(&format!("    {ln}: {}\n", lines[ln - 1]));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -564,12 +769,34 @@ mod tests {
         .unwrap();
         fs::write(tmp.join("docs/spec.md"), "Calls `verify_token`.\n").unwrap();
 
-        let mut hits = Vec::new();
-        walk_fallback(&tmp, &tmp, "verify_token", "", &mut hits);
+        let hits = walk_fallback_parallel(&tmp, "verify_token", "");
         let _ = fs::remove_dir_all(&tmp);
 
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().any(|h| h.bucket == ImpactBucket::Definitions));
         assert!(hits.iter().any(|h| h.bucket == ImpactBucket::Specs));
+    }
+
+    #[test]
+    fn context_block_preserves_indentation_and_merges_overlaps() {
+        let src = "fn demo() {\n    let a = 1;\n    let b = a + 2;\n    let c = b + 3;\n    let d = c + 4;\n    let e = d + 5;\n}\n";
+        let block = format_context_block("src/demo.rs", src, &[2, 4], 1);
+        assert!(block.contains("  src/demo.rs:L1-L5\n"));
+        assert!(block.contains("    2:     let a = 1;\n"));
+        assert!(block.contains("    4:     let c = b + 3;\n"));
+        assert!(!block.contains("    6:"));
+    }
+
+    #[test]
+    fn contains_bytes_handles_edge_cases() {
+        assert!(contains_bytes(b"abc", b"", true));
+        assert!(!contains_bytes(b"a", b"ab", true));
+        assert!(contains_bytes(b"xyz", b"z", true));
+        assert!(contains_bytes(b"xyz", b"X", false));
+        assert!(!contains_bytes(b"xyz", b"X", true));
+        assert!(contains_bytes(b"ab", b"ab", true));
+        assert!(contains_bytes(b"prefix_Token_end", b"token_end", false));
+        assert!(!contains_bytes(b"prefix_Token_end", b"token_end", true));
+        assert!(!contains_bytes(b"abcb", b"abce", true));
     }
 }

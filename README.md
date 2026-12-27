@@ -6,7 +6,7 @@ A fast, zero-dependency Rust CLI and skill pack built to work alongside Antigrav
 
 **Current status:** Pre-1.0 (`v0.1.0`) | **License:** [MIT](LICENSE)
 
-[Commands](COMMANDS.md) | [Benchmarks](BENCHMARKS.md) | [Install](INSTALL.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
+[Hybrid Compute](docs/HYBRID_COMPUTE.md) | [Commands](COMMANDS.md) | [Benchmarks](BENCHMARKS.md) | [Install](INSTALL.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
 ---
 
@@ -48,22 +48,33 @@ Full timing breakdowns and reproduction commands live in [BENCHMARKS.md](BENCHMA
 
 | Command | Purpose |
 | :--- | :--- |
-| `zing map <file>` | Prints a compact table of contents (line numbers and signatures) so your agent reads only the target slice (`--grep`, `--max-bytes`). |
-| `zing impact <name>` | Shows definitions, routes, schemas, callers, tests, and docs in 1 call (supports `--also <repo>` for sibling repos). |
-| `zing check "c1" "c2"` | Runs tests and linters in parallel; prints a 1-line `PASS` when green and strips ANSI noise while deduplicating errors when red. |
+| `zing map <file>` | Prints a compact table of contents (line numbers, optional `--range`, signatures) across Rust, PHP, Go, C/C++, JS/TS, Python, Kotlin/Java, SQL, Shell, CSS, and Markdown (`--grep "a\|b"`, `--max-bytes`; hides C/C++ `#define` noise unless filtered). |
+| `zing slice <file> <sym>` | Extracts the exact brace/indent-balanced line-numbered body of symbols (single-file or multi-file `<f1>:<s1> <f2>:<s2>`) in one bounded call (`--context`, `--max-bytes`). |
+| `zing impact <name>` | Shows definitions, routes, schemas, callers, tests, and docs in 1 call (`-C <N>` verbatim context ranges, `--also <repo>` for sibling repos; parallel fallback). |
+| `zing check "c1" "c2"` | Runs tests and linters in parallel; prints a 1-line `PASS` when green and folds ANSI noise with UTF-8 50/50 head+tail truncation + full-log spillback when red. |
+| `zing verify --diff` | Detects changed files, runs mapped `.zing.toml` (or built-in) checks in parallel, and emits a folded pass/fail scorecard. |
+| `zing wait` | Exponential-backoff TCP/HTTP readiness poller (`--tcp host:port` / `--http http://url`), replacing brittle `sleep` loops. |
+| `zing offload` | Config-driven remote build offloader (`~/.config/zing/offload.toml` / `.zing.toml`) with mandatory secret/cache `rsync` excludes and automatic local fallback. |
+| `zing hook <event>` | Sub-2ms Antigravity lifecycle hooks (`session-start` micro-pulse, 0-token `user_markdown` context gauge, verbose-only `rtk` rewrite, single-shot `>24 KB` code / `>20 KB` step-log unbounded read guard). |
 | `zing diff-context` | Prints `git diff` hunks with exact line numbers and the enclosing function or class name. |
 | `zing code-audit` | Scans changed hunks (`--diff`) or whole repos for common bugs and anti-patterns across 15 stacks. |
 | `zing sql-lint <file>` | Checks SQL and migrations for naming rules, legacy engines, or float/double money columns. |
 | `zing sec-audit --diff` | Runs `gitleaks`, `osv-scanner`, `cargo-audit`/`cargo-deny`, and optional `.zing.toml` probes in parallel. |
 | `zing plugins` | Lists Antigravity plugins, skills, hooks, and MCP servers across all 5 discovery layers and flags duplicates. |
 | `zing env-audit` | Scans languages, companion CLIs (with copy-paste install hints), build caches, active plugins, and needed skills in 1 shot. |
-| `zing skill-audit` | Checks `SKILL.md` files for token bloat, broken links, plugin collisions (`--doctor`), and private-info leaks (`--public`). |
-| `zing snap` | Prints a compact git and workspace summary (`--hook` emits Antigravity `SessionStart` JSON). |
-| `zing trace-digest` | Profiles Antigravity `transcript.jsonl` logs to pinpoint which tool calls burned the most tokens. |
+| `zing skill-audit` | Checks `SKILL.md` files for token bloat, oversized inline scripts (`>20L`), broken links, plugin collisions (`--doctor`), and private-info leaks (`--public`). |
+| `zing snap` | Prints a compact git and workspace summary (`--hook` emits 0-token `{}` when clean and a 1-line pulse when dirty). |
+| `zing trace-digest` | Zero-copy `transcript.jsonl` profiler with `--fleet [--days N] [--json]`, KV cache-bust reason attribution (`model_switch`, `ctx_drop`, `idle_gap`, `prefix_shift`), and 3-Session Rule candidates. |
 | `zing php` | Pure-Rust symbol index and helper lookup for PHP OOP projects without booting PHP. |
 | `zing flutter-audit` | Fast static check for Flutter and Dart layout and UI issues (supports custom `--rules`). |
 
-Full flags, options, and examples for all 14 commands live in [COMMANDS.md](COMMANDS.md).
+Full flags, options, and examples live in [COMMANDS.md](COMMANDS.md).
+
+## Break-Even Scope
+
+- **Small repos (`<20` files or `<5k` LOC):** Use `rg -n` and native bounded file reads directly; skip `zing map`, `zing slice`, and `zing impact` (extra pre-read turns cost more than reading small files directly).
+- **Large files & multi-repo trees (`>500L` / cross-repo):** Use `zing map --grep "a|b"`, `zing slice <f1>:<s1> <f2>:<s2>`, and `zing impact -C 2`.
+- **Every repo size:** Use `zing check`, `zing verify --diff`, `zing trace-digest`, `zing skill-audit`, and `zing hook` for pre-history output folding and telemetry.
 
 ---
 
