@@ -31,13 +31,14 @@ description: >-
 | Security scan (secrets, OSV, RustSec) | `zing sec-audit [--diff] [dir]` |
 | Transcript / fuel-economy / 3-Session audit | `zing trace-digest [--list \| --fleet [--days <N>]] [conv_id \| latest]` |
 | Antigravity hooks (sub-2ms, fail-open) | `zing hook <session-start\|pre-invocation\|pre-tool-use>` |
+| Companion tools & 24h update check | `zing tools [--check]` · `zing update [--check \| --apply]` |
 | Cold repo overview | `zing snap [--hook] [dir]` (`--hook` emits `{}` when clean) |
 
 ## Companion Fast CLIs
-`rg` over `grep` · `fd` over `find` · `ast-grep` for AST queries · `jaq` (or `jq`) for JSON · `rtk` for verbose single commands (`zing check` for 2+ parallel commands) · `dust` over `du` · `procs` over `ps` · `tokei` for LOC stats.
+`rg` over `grep` · `fd` over `find` · `ast-grep` for AST queries · `jaq` (or `jq`) for JSON · `rtk` for verbose single commands (`zing check` for 2+ parallel commands) · `dust` over `du` · `procs` over `ps` · `tokei` for LOC stats · `papz` over Playwright/Puppeteer · `squiz` for PDF/OCR.
 
 ## Hard Rules (Break-Even Discipline)
 - **STOP condition**: Once `rg -n` or `zing map --grep`/`slice` locates target lines, read **only** those slices — never run blind parallel full-file maps or dump whole `>500L` files.
 - **Skip on Tiny/Small jobs**: Do NOT run `zing map`, `zing slice`, `zing impact`, `zing offload`, or subagents on small repos (`<20` files or `<5k` LOC) or `<10s` checks — `rg -n` + native `read_file` finishes in fewer turns; reserve `zing impact` for large/multi-repo trees.
-- **Kill-switches**: `ZING_HOOK_RAW=1` (skip rewrites/read-guard) · `ZING_HOOK_DISABLE=1` (bypass all `zing hook` events).
+- **Kill-switches**: `ZING_HOOK_RAW=1` (skip rewrites/read-guard) · `ZING_HOOK_DISABLE=1` (bypass all `zing hook` events) · `ZING_NO_UPDATE_CHECK=1` (silence 24h GitHub update check).
 - **NEVER** replace native `read_file`/`edit_file` with shell redirects or duplicate installed plugin tools.

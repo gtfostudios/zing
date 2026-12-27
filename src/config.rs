@@ -263,7 +263,7 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-fn strip_inline_comment(line: &str) -> &str {
+pub(crate) fn strip_inline_comment(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
@@ -283,7 +283,7 @@ fn strip_inline_comment(line: &str) -> &str {
     line
 }
 
-fn parse_toml_string(val: &str) -> Option<String> {
+pub(crate) fn parse_toml_string(val: &str) -> Option<String> {
     let v = val.trim();
     if v.len() >= 2
         && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
@@ -297,7 +297,7 @@ fn parse_toml_string(val: &str) -> Option<String> {
     None
 }
 
-fn parse_toml_string_array(val: &str) -> Vec<String> {
+pub(crate) fn parse_toml_string_array(val: &str) -> Vec<String> {
     let v = val.trim();
     if !(v.starts_with('[') && v.ends_with(']')) {
         return parse_toml_string(v).into_iter().collect();

@@ -1,6 +1,8 @@
 #[cfg(any(feature = "core", feature = "audit"))]
 mod config;
 mod plugins;
+#[cfg(any(feature = "core", feature = "audit"))]
+mod tools;
 
 #[cfg(feature = "core")]
 mod check;
@@ -61,6 +63,8 @@ USAGE:
   zing offload [--local] [--dry-run] [--raw] [--cmd <shell>] [--pull <rel>] [--target <name>] [dir]
   zing snap [--hook] [--full] [--max-bytes <N>] [dir]
   zing hook <session-start|pre-invocation|pre-tool-use>
+  zing tools [--check]
+  zing update [--check | --apply]
   zing trace-digest [--list | --fleet [--days <N>]] [--top <N>] [--brain-dir <dir>] [conv_id_prefix | latest]
   zing plugins [--json] [project_dir]
   zing env-audit [--json] [--catalog <skills_dir>] [project_dir]
@@ -82,6 +86,8 @@ SUBCOMMANDS:
   offload       Config-driven remote build offloader with secret/cache excludes and local fallback
   snap          Print workspace/git snapshot (--hook emits 0-token micro-pulse when clean)
   hook          Sub-2ms Antigravity lifecycle hooks (session-start, pre-invocation, pre-tool-use)
+  tools         List built-in companion CLIs and user tools.toml entries (--check checks releases)
+  update        Check 24h cached GitHub release tag and show upgrade command (--apply standalone only)
   trace-digest  Profile transcript.jsonl tokens, --fleet fuel economy & 3-Session Rule candidates
   plugins       Inspect installed Antigravity plugins, skills, hooks, MCP servers & conflicts
   env-audit     Run 5-layer codebase, toolchain, cache, service, plugin & skill gap audit
@@ -215,6 +221,26 @@ fn main() -> ExitCode {
             #[cfg(not(feature = "core"))]
             {
                 feature_disabled("hook", "core")
+            }
+        }
+        "tools" => {
+            #[cfg(any(feature = "core", feature = "audit"))]
+            {
+                tools::run_tools(&args[1..])
+            }
+            #[cfg(not(any(feature = "core", feature = "audit")))]
+            {
+                feature_disabled("tools", "core")
+            }
+        }
+        "update" => {
+            #[cfg(any(feature = "core", feature = "audit"))]
+            {
+                tools::run_update(&args[1..])
+            }
+            #[cfg(not(any(feature = "core", feature = "audit")))]
+            {
+                feature_disabled("update", "core")
             }
         }
         "trace-digest" | "tracedigest" => {

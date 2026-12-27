@@ -1,5 +1,6 @@
 use crate::config::load_project_config;
 use crate::plugins::discover_inventory;
+use crate::tools::{find_binary, load_user_tools};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -255,6 +256,18 @@ pub fn run(args: &[String]) -> ExitCode {
     let plugin_ids: Vec<String> = plugin_inv.plugins.iter().map(|p| p.id.clone()).collect();
     let duplicate_names: Vec<String> = plugin_inv.duplicate_skills.keys().cloned().collect();
     let (missing_fast, install_hints) = recommend_companion_tools(&tools);
+    let context_tools = recommend_context_tools(&stacks, &scan, &tools);
+    let user_tools: Vec<String> = load_user_tools()
+        .into_iter()
+        .map(|u| {
+            let status = if find_binary(&u.bin).is_some() {
+                "ok"
+            } else {
+                "missing"
+            };
+            format!("{} [{status}]", u.name)
+        })
+        .collect();
 
     if as_json {
         print_json_report(
@@ -265,6 +278,8 @@ pub fn run(args: &[String]) -> ExitCode {
             &tools,
             &missing_fast,
             &install_hints,
+            &context_tools,
+            &user_tools,
             &cache_notes,
             &services,
             &plugin_ids,
@@ -303,7 +318,8 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 
     let fast_nav: Vec<&str> = [
-        "rg", "fd", "ast-grep", "rtk", "jaq", "jq", "dust", "procs", "tokei", "zing",
+        "rg", "fd", "ast-grep", "rtk", "jaq", "jq", "dust", "procs", "tokei", "papz", "squiz",
+        "zing",
     ]
     .into_iter()
     .filter(|t| tools.contains(*t))
@@ -342,6 +358,15 @@ pub fn run(args: &[String]) -> ExitCode {
         for hint in &install_hints {
             println!("   Install hint: {hint}");
         }
+    }
+    if !context_tools.is_empty() {
+        println!("   Context-Gated Tool Suggestions:");
+        for note in &context_tools {
+            println!("   - {note}");
+        }
+    }
+    if !user_tools.is_empty() {
+        println!("   User Tools (tools.toml): {}", user_tools.join(", "));
     }
     println!("   Build/Linters Installed: {}", linters.join(", "));
 
@@ -872,6 +897,8 @@ fn probe_tools() -> BTreeSet<String> {
         "dust",
         "procs",
         "tokei",
+        "papz",
+        "squiz",
         "zing",
         "apt-get",
         "dnf",
@@ -1084,6 +1111,40 @@ fn recommend_companion_tools(tools: &BTreeSet<String>) -> (Vec<String>, Vec<Stri
     (missing, hints)
 }
 
+fn recommend_context_tools(
+    stacks: &BTreeSet<String>,
+    scan: &RepoScan,
+    tools: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    let has_web = stacks.contains("web-bun")
+        || stacks.contains("web-spa")
+        || stacks.contains("php")
+        || stacks.contains("php-laravel")
+        || stacks.contains("typescript")
+        || stacks.contains("javascript")
+        || scan.manifests.contains("package.json")
+        || scan.manifests.contains("composer.json")
+        || ["html", "php", "phtml", "js", "ts", "tsx", "jsx"]
+            .iter()
+            .any(|ext| scan.ext_counts.contains_key(*ext));
+    if has_web && !tools.contains("papz") {
+        notes.push(
+            "papz (web/browser QA over Playwright/Puppeteer): https://github.com/gtfostudios/papz"
+                .to_string(),
+        );
+    }
+
+    let has_pdf_or_py = scan.ext_counts.contains_key("pdf") || stacks.contains("python");
+    if has_pdf_or_py && !tools.contains("squiz") {
+        notes.push(
+            "squiz (local PDF/OCR extraction for agent workflows): https://github.com/gtfostudios/squiz"
+                .to_string(),
+        );
+    }
+    notes
+}
+
 fn probe_relevant_services() -> Vec<String> {
     let Ok(out) = Command::new("systemctl")
         .args([
@@ -1235,6 +1296,8 @@ fn print_json_report(
     tools: &BTreeSet<String>,
     missing_fast: &[String],
     install_hints: &[String],
+    context_tools: &[String],
+    user_tools: &[String],
     cache_notes: &[String],
     services: &[String],
     plugins: &[String],
@@ -1255,7 +1318,7 @@ fn print_json_report(
     let scaff_v: Vec<String> = scaffolding.iter().cloned().collect();
     let tools_v: Vec<String> = tools.iter().cloned().collect();
     println!(
-        "{{\"workspace\":\"{}\",\"filesScanned\":{},\"stacks\":{},\"scaffoldingStacks\":{},\"tools\":{},\"missingFastTools\":{},\"installHints\":{},\"cacheNotes\":{},\"services\":{},\"plugins\":{},\"coveredByPlugins\":{},\"duplicateSkills\":{},\"activeSkills\":{},\"mountRecommended\":{},\"gaps\":{}}}",
+        "{{\"workspace\":\"{}\",\"filesScanned\":{},\"stacks\":{},\"scaffoldingStacks\":{},\"tools\":{},\"missingFastTools\":{},\"installHints\":{},\"contextTools\":{},\"userTools\":{},\"cacheNotes\":{},\"services\":{},\"plugins\":{},\"coveredByPlugins\":{},\"duplicateSkills\":{},\"activeSkills\":{},\"mountRecommended\":{},\"gaps\":{}}}",
         root.display(),
         scan.files_scanned,
         fmt_arr(&stacks_v),
@@ -1263,6 +1326,8 @@ fn print_json_report(
         fmt_arr(&tools_v),
         fmt_arr(missing_fast),
         fmt_arr(install_hints),
+        fmt_arr(context_tools),
+        fmt_arr(user_tools),
         fmt_arr(cache_notes),
         fmt_arr(services),
         fmt_arr(plugins),

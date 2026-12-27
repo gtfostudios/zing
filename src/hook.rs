@@ -103,19 +103,42 @@ fn handle_pre_invocation(stdin_bytes: &[u8]) -> String {
         return "{}".to_string();
     }
 
-    let Ok(raw_str) = std::str::from_utf8(stdin_bytes) else {
-        return "{}".to_string();
-    };
-    let Ok(JsonVal::Obj(fields)) = parse_mini_json(raw_str.trim()) else {
-        return "{}".to_string();
-    };
-    let Some(tr_path) = get_str(&fields, "transcriptPath").filter(|s| !s.is_empty()) else {
-        return "{}".to_string();
-    };
+    let mut notices: Vec<String> = Vec::new();
+    // Skip detached spawn and real user cache reads inside unit tests.
+    if !cfg!(test) {
+        crate::tools::maybe_spawn_bg_update_check();
+        if let Some(note) = crate::tools::pending_update_notice() {
+            notices.push(note);
+        }
+        if let Some(note) = crate::tools::pending_missed_tool_notice() {
+            notices.push(note);
+        }
+    }
 
-    let Some(ctx_tokens) = read_latest_context_tokens(Path::new(tr_path)) else {
+    // 2. Context-gauge check (emits strictly human-visible 0-token markdown)
+    if let Some(gauge) = evaluate_context_gauge(stdin_bytes) {
+        notices.push(gauge);
+    }
+
+    if notices.is_empty() {
         return "{}".to_string();
+    }
+
+    let md = notices.join("\n");
+    // Emit strictly human-visible markdown: empty systemMessage sends 0 tokens to the model.
+    format!(
+        "{{\"injectSteps\":[{{\"systemMessage\":{{\"systemMessage\":\"\",\"metadata\":{{\"user_markdown\":\"{}\"}}}}}}]}}",
+        json_escape(&md)
+    )
+}
+
+fn evaluate_context_gauge(stdin_bytes: &[u8]) -> Option<String> {
+    let raw_str = std::str::from_utf8(stdin_bytes).ok()?;
+    let Ok(JsonVal::Obj(fields)) = parse_mini_json(raw_str.trim()) else {
+        return None;
     };
+    let tr_path = get_str(&fields, "transcriptPath").filter(|s| !s.is_empty())?;
+    let ctx_tokens = read_latest_context_tokens(Path::new(tr_path))?;
 
     let warn_1 = env::var("ZING_CTX_WARN_1")
         .ok()
@@ -147,11 +170,11 @@ fn handle_pre_invocation(stdin_bytes: &[u8]) -> String {
                 let _ = fs::write(p, "0");
             }
         }
-        return "{}".to_string();
+        return None;
     }
 
     if bucket == 0 || bucket <= prev_bucket {
-        return "{}".to_string();
+        return None;
     }
 
     if let Some(ref p) = state_file {
@@ -162,21 +185,15 @@ fn handle_pre_invocation(stdin_bytes: &[u8]) -> String {
     }
 
     let k = ctx_tokens / 1000;
-    let md = if bucket == 2 {
-        format!(
+    if bucket == 2 {
+        Some(format!(
             "> **Context gauge: ~{k}k tokens.** Run `/compact` or start a fresh session before an idle break to avoid large KV-cache rebuilds."
-        )
+        ))
     } else {
-        format!(
+        Some(format!(
             "> **Context gauge: ~{k}k tokens.** Consider `/compact` soon or isolating broad reads in a `research` subagent."
-        )
-    };
-
-    // Emit strictly human-visible markdown: empty systemMessage sends 0 tokens to the model.
-    format!(
-        "{{\"injectSteps\":[{{\"systemMessage\":{{\"systemMessage\":\"\",\"metadata\":{{\"user_markdown\":\"{}\"}}}}}}]}}",
-        json_escape(&md)
-    )
+        ))
+    }
 }
 
 /// Reverse-seek the trailing 16 KB of `transcriptPath` to read the newest `input_tokens + cache_read_tokens`.
@@ -245,10 +262,14 @@ fn handle_pre_tool_use(stdin_bytes: &[u8]) -> String {
 
     match name {
         "run_command" => {
+            let cmd = get_str(args, "CommandLine").unwrap_or("");
+            // Passive miss tracking only; never rewrites or blocks grep/find/cp/jq/ps.
+            if !cfg!(test) {
+                crate::tools::record_missed_tool_if_applicable(cmd);
+            }
             if !rtk_available() {
                 return "{\"decision\":\"allow\"}".to_string();
             }
-            let cmd = get_str(args, "CommandLine").unwrap_or("");
             if let Some(rewritten) = maybe_rewrite_rtk(cmd) {
                 return format!(
                     "{{\"decision\":\"allow\",\"overwrite\":{{\"CommandLine\":\"{}\"}}}}",
@@ -868,6 +889,16 @@ mod tests {
             "{\"decision\":\"allow\"}"
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pre_tool_use_never_rewrites_or_denies_grep() {
+        let payload =
+            r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"grep -rn foo src/"}}}"#;
+        assert_eq!(
+            handle_pre_tool_use(payload.as_bytes()),
+            "{\"decision\":\"allow\"}"
+        );
     }
 
     #[test]
