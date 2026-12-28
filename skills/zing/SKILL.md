@@ -23,6 +23,8 @@ description: >-
 | End-of-task verification (`≥2` checks) | `zing verify --diff [dir]` (auto-maps changed extensions via `.zing.toml`) |
 | Service readiness polling (never `sleep`) | `zing wait <--tcp host:port \| --http http://url> [--expect 200\|2xx]` |
 | Heavy remote build / cross-compile | `zing offload [--dry-run] [--local] [--cmd <shell>] [--pull <rel>] [dir]` |
+| Distilled KB lookup / 0-tok log harvest | `zing kb <search\|peek\|get\|stale\|harvest> [--builtin] [args]` |
+| Library registry & public-leak dep gate | `zing libs <list\|search\|check [--public]> [dir]` |
 | Changed-hunk or workspace anti-slop scan | `zing code-audit [--diff] [dir]` |
 | Migration or `.sql` schema file | `zing sql-lint [--dialect sqlite\|mariadb] [--strict] <file...>` |
 | Pure-PHP OOP helper search / ratchet | `zing php search <query>` · `zing php get <Sym>` · `zing php check --diff` |

@@ -1,0 +1,2 @@
+# Mark zing as a public repository so `zing libs check` enforces public-leak checks by default.
+public = true

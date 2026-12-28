@@ -14,3 +14,6 @@
 
 # Custom private-term blocklist file for `zing skill-audit --public`
 # blocklist_file = "~/.config/zing/public-blocklist.txt"
+
+# Mark this repository as public so `zing libs check` enforces public-leak rules by default
+# public = true

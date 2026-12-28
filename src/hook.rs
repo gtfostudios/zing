@@ -126,24 +126,28 @@ fn handle_pre_invocation(stdin_bytes: &[u8]) -> String {
         }
     }
 
-    // 2. Context-gauge check (emits strictly human-visible 0-token markdown, debounced via state)
-    if let Some(gauge) = evaluate_context_gauge(stdin_bytes) {
+    // 2. Context-gauge check (bucket 1 = 0-token user_markdown; bucket 2 = once-per-crossing model nudge)
+    let mut model_msg = String::new();
+    if let Some((gauge, model_note)) = evaluate_context_gauge(stdin_bytes) {
         notices.push(gauge);
+        if let Some(note) = model_note {
+            model_msg = note;
+        }
     }
 
-    if notices.is_empty() {
+    if notices.is_empty() && model_msg.is_empty() {
         return "{}".to_string();
     }
 
     let md = notices.join("\n");
-    // Emit strictly human-visible markdown: empty systemMessage sends 0 tokens to the model.
     format!(
-        "{{\"injectSteps\":[{{\"systemMessage\":{{\"systemMessage\":\"\",\"metadata\":{{\"user_markdown\":\"{}\"}}}}}}]}}",
+        "{{\"injectSteps\":[{{\"systemMessage\":{{\"systemMessage\":\"{}\",\"metadata\":{{\"user_markdown\":\"{}\"}}}}}}]}}",
+        json_escape(&model_msg),
         json_escape(&md)
     )
 }
 
-fn evaluate_context_gauge(stdin_bytes: &[u8]) -> Option<String> {
+fn evaluate_context_gauge(stdin_bytes: &[u8]) -> Option<(String, Option<String>)> {
     let raw_str = std::str::from_utf8(stdin_bytes).ok()?;
     let Ok(JsonVal::Obj(fields)) = parse_mini_json(raw_str.trim()) else {
         return None;
@@ -201,16 +205,29 @@ fn evaluate_context_gauge(stdin_bytes: &[u8]) -> Option<String> {
 
     let k = ctx_tokens / 1000;
     if bucket == 2 && is_orchestrator {
-        Some(format!(
-            "> **Context gauge: ~{k}k tokens (Orchestrator).** Dual-cache TTL busts spike above 150k across plan/execute switches — run `/compact` or start a fresh session."
+        Some((
+            format!(
+                "> **Context gauge: ~{k}k tokens (Orchestrator).** Dual-cache TTL busts spike above 150k across plan/execute switches — run `/compact` or start a fresh session."
+            ),
+            Some(format!(
+                "[zing] Context ~{k}k (Orchestrator). Dual-cache busts spike >150k: finish current atomic step, distill durable findings to KB if relevant, and advise /compact or fresh session."
+            )),
         ))
     } else if bucket == 2 {
-        Some(format!(
-            "> **Context gauge: ~{k}k tokens.** Run `/compact` or start a fresh session before an idle break to avoid large KV-cache rebuilds."
+        Some((
+            format!(
+                "> **Context gauge: ~{k}k tokens.** Run `/compact` or start a fresh session before an idle break to avoid large KV-cache rebuilds."
+            ),
+            Some(format!(
+                "[zing] Context ~{k}k. Finish current atomic step and advise /compact or fresh session before idle gaps."
+            )),
         ))
     } else {
-        Some(format!(
-            "> **Context gauge: ~{k}k tokens.** Consider `/compact` soon or isolating broad reads in a `research` subagent."
+        Some((
+            format!(
+                "> **Context gauge: ~{k}k tokens.** Consider `/compact` soon or isolating broad reads in a `research` subagent."
+            ),
+            None,
         ))
     }
 }
@@ -507,6 +524,12 @@ fn should_rewrite_segment(t: &str, cwd: Option<&Path>) -> bool {
                 "--files",
                 "-m",
                 "--max-count",
+                "-A",
+                "--after-context",
+                "-B",
+                "--before-context",
+                "-C",
+                "--context",
             ],
         ) && !is_single_file_rg(t, cwd)
     } else if t.starts_with("ls ") {
@@ -660,7 +683,10 @@ fn has_any_token(cmd: &str, flags: &[&str]) -> bool {
         flags.iter().any(|f| {
             tok == *f
                 || (f.starts_with("--") && tok.starts_with(&format!("{f}=")))
-                || (*f == "-m" && tok.starts_with("-m") && tok.len() > 2)
+                || (matches!(*f, "-m" | "-A" | "-B" | "-C")
+                    && tok.starts_with(f)
+                    && tok.len() > 2
+                    && tok[2..].bytes().all(|b| b.is_ascii_digit()))
         })
     })
 }
@@ -901,10 +927,12 @@ mod tests {
         // Repeated turn in same bucket -> silent
         assert_eq!(handle_pre_invocation(make_payload(0).as_bytes()), "{}");
 
-        // Jump to 210k -> bucket 2
+        // Jump to 210k -> bucket 2 emits a single model-visible nudge, then debounces.
         write_tr(10_000, 200_000);
         let second = handle_pre_invocation(make_payload(0).as_bytes());
         assert!(second.contains("210k"));
+        assert!(second.contains("\"[zing] Context ~210k."));
+        assert_eq!(handle_pre_invocation(make_payload(0).as_bytes()), "{}");
 
         // After /compact down to 40k -> resets state cleanly
         write_tr(40_000, 0);
@@ -1044,6 +1072,7 @@ mod tests {
         let orch_out = handle_pre_invocation(orch_payload.as_bytes());
         assert!(orch_out.contains("(Orchestrator)"));
         assert!(orch_out.contains("Dual-cache TTL"));
+        assert!(orch_out.contains("Dual-cache busts spike >150k"));
         assert!(orch_out.contains("160k"));
 
         let std_tr = std_dir.join("transcript.jsonl");
@@ -1060,9 +1089,26 @@ mod tests {
         );
         let std_out = handle_pre_invocation(std_payload.as_bytes());
         assert!(!std_out.contains("(Orchestrator)"));
+        assert!(std_out.contains("\"systemMessage\":\"\""));
         assert!(std_out.contains("Consider `/compact` soon"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rtk_skips_rg_context_flags_but_rewrites_plain_rg() {
+        assert_eq!(
+            maybe_rewrite_rtk("rg -n foo src/").as_deref(),
+            Some("rtk rg -n foo src/")
+        );
+        assert!(maybe_rewrite_rtk("rg -n -A 5 foo src/").is_none());
+        assert!(maybe_rewrite_rtk("rg -B 2 foo src/").is_none());
+        assert!(maybe_rewrite_rtk("rg -C 2 foo src/").is_none());
+        assert!(maybe_rewrite_rtk("rg -C2 foo src/").is_none());
+        assert!(maybe_rewrite_rtk("rg -A10 foo src/").is_none());
+        assert!(maybe_rewrite_rtk("rg --context=3 foo src/").is_none());
+        assert!(maybe_rewrite_rtk("rg --after-context=2 foo src/").is_none());
+        assert!(maybe_rewrite_rtk("rg --before-context=2 foo src/").is_none());
     }
 
     #[test]

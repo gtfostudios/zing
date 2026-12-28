@@ -233,6 +233,18 @@ fn build_commands(dir: &Path, cfg: &ZingConfig, b: &ChangedBuckets) -> Vec<Strin
         } else {
             push("zing code-audit --diff .".to_string());
         }
+        let cargo_changed = b.rust.iter().any(|f| {
+            let low = f.to_ascii_lowercase();
+            low == "cargo.toml" || low.ends_with("/cargo.toml")
+        });
+        if cargo_changed && config::user_config_dir().is_some_and(|d| d.join("libs.toml").is_file())
+        {
+            if cfg.public {
+                push("zing libs check --public .".to_string());
+            } else {
+                push("zing libs check .".to_string());
+            }
+        }
     }
 
     // SQL

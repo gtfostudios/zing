@@ -7,6 +7,11 @@ All notable changes to `zing` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Knowledge base (`zing kb`)**: Pluggable Markdown KB indexer (`backend_cmd` delegation with built-in identifier-aware BM25 fallback), 3-level pull funnel (`search`/`peek`/`get --section`/`refs`/`stale`), YAML folded scalar (`>-`/`|`) parsing, and zero-LLM-token `harvest` transcript scanner (folds subagents and `/swarm` workers, filters already-captured `source_conv` entries via `--include-captured` override).
+- **Dual-tier library registry (`zing libs`)**: Local `libs.toml` capability search and `check [--public] [--strict]` gate (skips self-recommendations and `[dev-dependencies]` tips while still blocking private deps and `package = "..."` rename aliases in public repos).
+- **Cross-OS config/cache/data paths**: Resolves `$ZING_*_DIR`, Windows `%APPDATA%`/`%LOCALAPPDATA%`, macOS `~/Library`, and Linux `$XDG_*` consistently across `kb`, `libs`, `code-audit`, and `tools`.
+- **Navigation, verification & offload**: Added `zing slice`, `zing verify --diff` (auto-runs `zing libs check` when `Cargo.toml` changes), `zing wait`, `zing offload`, `zing tools`, and `zing update`.
+- **Lifecycle hooks & telemetry**: Added `zing hook` (sub-2ms `session-start`, mid-turn context gauge with once-per-crossing `bucket 2` model nudge, quote-aware `rtk` rewrite bypassing `rg` `-A`/`-B`/`-C` context flags, single-shot unbounded read guard) and `zing trace-digest --fleet` (cache-bust reason attribution, LLM speed, RTK savings stats).
 - **Skill (`skills/effort-routing/`):** Dynamic thinking-effort routing rubric (`Low`, `Medium`, `High`, `XHigh`) for Antigravity subagents, staged `run_workflow` pipelines, and `/swarm` workers (20 bundled public skills total).
 - **Documentation suite:** Added `BENCHMARKS.md`, `COMMANDS.md`, `INSTALL.md`, `SECURITY.md`, and `TODO.md` alongside a refreshed `README.md`.
 

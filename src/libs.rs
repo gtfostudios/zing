@@ -275,6 +275,7 @@ fn cmd_search(libs: &[LibEntry], args: &[String]) -> ExitCode {
 struct DepUse {
     name: String,
     path_val: Option<String>,
+    is_dev: bool,
 }
 
 fn cmd_check(libs: &[LibEntry], args: &[String]) -> ExitCode {
@@ -338,7 +339,9 @@ fn evaluate_manifests(
             .unwrap_or(manifest)
             .display()
             .to_string();
-        for dep in parse_cargo_deps(&raw) {
+        let (pkg_name, deps) = parse_cargo_manifest(&raw);
+        let pkg_norm = pkg_name.as_deref().map(normalize_crate_name);
+        for dep in deps {
             if is_public {
                 for lib in libs.iter().filter(|l| l.tier == "private") {
                     let name_hit = dep.name.eq_ignore_ascii_case(&lib.name)
@@ -355,8 +358,18 @@ fn evaluate_manifests(
                     }
                 }
             }
+            if dep.is_dev {
+                continue;
+            }
             for lib in libs {
                 if is_public && lib.tier == "private" {
+                    continue;
+                }
+                // Never recommend a library to itself (e.g. crypto/archive crate internals).
+                if pkg_norm
+                    .as_deref()
+                    .is_some_and(|p| p == normalize_crate_name(&lib.name))
+                {
                     continue;
                 }
                 if lib
@@ -407,9 +420,17 @@ fn collect_cargo_manifests(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn parse_cargo_deps(raw: &str) -> Vec<DepUse> {
+fn normalize_crate_name(s: &str) -> String {
+    s.to_ascii_lowercase().replace('-', "_")
+}
+
+fn parse_cargo_manifest(raw: &str) -> (Option<String>, Vec<DepUse>) {
+    let mut pkg_name: Option<String> = None;
     let mut deps = Vec::new();
+    let mut in_package = false;
     let mut in_deps = false;
+    let mut is_dev = false;
+
     for line in raw.lines() {
         let clean = strip_inline_comment(line).trim();
         if clean.is_empty() {
@@ -417,6 +438,8 @@ fn parse_cargo_deps(raw: &str) -> Vec<DepUse> {
         }
         if clean.starts_with('[') && clean.ends_with(']') {
             let sec = clean[1..clean.len() - 1].trim().to_ascii_lowercase();
+            in_package = sec == "package";
+            is_dev = sec == "dev-dependencies" || sec.ends_with(".dev-dependencies");
             in_deps = sec == "dependencies"
                 || sec == "dev-dependencies"
                 || sec == "build-dependencies"
@@ -426,35 +449,65 @@ fn parse_cargo_deps(raw: &str) -> Vec<DepUse> {
                 || sec.ends_with(".build-dependencies");
             continue;
         }
-        if !in_deps {
-            continue;
-        }
         let Some((k, v)) = clean.split_once('=') else {
             continue;
         };
+        if in_package {
+            if k.trim() == "name" {
+                if let Some(s) = parse_toml_string(v.trim()) {
+                    pkg_name = Some(s);
+                }
+            }
+            continue;
+        }
+        if !in_deps {
+            continue;
+        }
         let key = k.trim().trim_matches('"');
         if key.is_empty() {
             continue;
         }
         let val = v.trim();
-        let path_val = extract_inline_path(val);
-        let name = key.split('.').next().unwrap_or(key).to_string();
-        deps.push(DepUse { name, path_val });
+        let path_val = extract_inline_str(val, "path");
+        let alias_pkg = extract_inline_str(val, "package");
+        let name = alias_pkg.unwrap_or_else(|| key.split('.').next().unwrap_or(key).to_string());
+        deps.push(DepUse {
+            name,
+            path_val,
+            is_dev,
+        });
     }
-    deps
+    (pkg_name, deps)
 }
 
-fn extract_inline_path(val: &str) -> Option<String> {
-    let idx = val.find("path")?;
-    let after = val[idx + 4..].trim_start();
-    let after_eq = after.strip_prefix('=')?.trim_start();
-    let quote = after_eq.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
+#[cfg(test)]
+fn parse_cargo_deps(raw: &str) -> Vec<DepUse> {
+    parse_cargo_manifest(raw).1
+}
+
+fn extract_inline_str(val: &str, key: &str) -> Option<String> {
+    let mut search_from = 0usize;
+    while let Some(rel) = val[search_from..].find(key) {
+        let idx = search_from + rel;
+        let boundary_ok = idx == 0
+            || val[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c == '{' || c == ',' || c.is_whitespace());
+        if boundary_ok {
+            let after = val[idx + key.len()..].trim_start();
+            if let Some(after_eq) = after.strip_prefix('=').map(str::trim_start) {
+                let quote = after_eq.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let rest = &after_eq[1..];
+                    let end = rest.find(quote)?;
+                    return Some(rest[..end].to_string());
+                }
+            }
+        }
+        search_from = idx + key.len();
     }
-    let rest = &after_eq[1..];
-    let end = rest.find(quote)?;
-    Some(rest[..end].to_string())
+    None
 }
 
 #[cfg(test)]
@@ -520,6 +573,64 @@ replaces = ["zip"]
         let (priv_errs, priv_tips) = evaluate_manifests(&[manifest], &tmp, &libs, false);
         assert!(priv_errs.is_empty());
         assert_eq!(priv_tips.len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skips_self_and_dev_dep_tips_while_catching_dev_and_alias_leaks() {
+        let tmp = env::temp_dir().join(format!(
+            "zing-libs-edge-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let libs = parse_libs_toml(
+            "[[lib]]\nname = \"alpha-sec\"\ntier = \"private\"\nreplaces = [\"sha2\"]\nnotes = \"crypto helper\"\n\
+             [[lib]]\nname = \"beta-zip\"\ntier = \"public\"\nreplaces = [\"zip\"]\nnotes = \"bounded zip\"\n",
+        );
+
+        // (a) Library depending on its own replaced crate emits no self-tip.
+        let self_m = tmp.join("self.toml");
+        fs::write(
+            &self_m,
+            "[package]\nname = \"alpha-sec\"\n[dependencies]\nsha2 = \"0.10\"\n",
+        )
+        .unwrap();
+        let (errs, tips) = evaluate_manifests(&[self_m], &tmp, &libs, false);
+        assert!(errs.is_empty());
+        assert!(tips.is_empty());
+
+        // (b) dev-dependencies skip replacement tips but still fail public-leak checks.
+        let dev_m = tmp.join("dev.toml");
+        fs::write(
+            &dev_m,
+            "[package]\nname = \"demo\"\n[dev-dependencies]\nzip = \"2\"\nalpha-sec = \"0.1\"\n",
+        )
+        .unwrap();
+        let (errs, tips) = evaluate_manifests(&[dev_m], &tmp, &libs, true);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("alpha-sec"));
+        assert!(tips.is_empty());
+
+        // (c) Cargo package rename alias without path still triggers public-leak.
+        let alias_m = tmp.join("alias.toml");
+        fs::write(
+            &alias_m,
+            "[package]\nname = \"demo\"\n[dependencies]\nmy_db = { package = \"alpha-sec\", version = \"0.1\" }\n",
+        )
+        .unwrap();
+        let (errs, tips) = evaluate_manifests(&[alias_m], &tmp, &libs, true);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("alpha-sec"));
+        assert!(tips.is_empty());
+
+        // Ensure helper parses alias and ignores substring key false positives.
+        let deps =
+            parse_cargo_deps("[dependencies]\nfoo = { foo_path = \"x\", path = \"../bar\" }\n");
+        assert_eq!(deps[0].path_val.as_deref(), Some("../bar"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

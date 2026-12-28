@@ -55,7 +55,9 @@ Full timing breakdowns and reproduction commands live in [BENCHMARKS.md](BENCHMA
 | `zing verify --diff` | Detects changed files, runs mapped `.zing.toml` (or built-in) checks in parallel, and emits a folded pass/fail scorecard. |
 | `zing wait` | Exponential-backoff TCP/HTTP readiness poller (`--tcp host:port` / `--http http://url`), replacing brittle `sleep` loops. |
 | `zing offload` | Config-driven remote build offloader (`~/.config/zing/offload.toml` / `.zing.toml`) with mandatory secret/cache `rsync` excludes and automatic local fallback. |
-| `zing hook <event>` | Sub-2ms Antigravity lifecycle hooks (`session-start` micro-pulse, 0-token `user_markdown` context gauge, verbose-only `rtk` rewrite, single-shot `>24 KB` code / `>20 KB` step-log unbounded read guard, detached 24h update check, passive missed-tool tracker). |
+| `zing kb` | Token-lean Markdown knowledge-base index (pluggable `backend_cmd`, built-in identifier-aware BM25 fallback, freshness TTLs, and 0-LLM-token `harvest` transcript scanner). |
+| `zing libs` | Dual-tier local library registry (`libs.toml`), capability search, and anti-leak dependency checker (`--public` / `.zing.toml` `public = true`). |
+| `zing hook <event>` | Sub-2ms Antigravity lifecycle hooks (`session-start` micro-pulse, context gauge, verbose-only `rtk` rewrite, single-shot `>24 KB` code / `>20 KB` step-log unbounded read guard, detached 24h update check, passive missed-tool tracker). |
 | `zing tools [--check]` | Lists built-in companion CLIs (`rg`, `fd`, `ast-grep`, `jaq`, `rtk`, `dust`, `procs`, `tokei`, `papz`, `squiz`) plus user entries from `~/.config/zing/tools.toml` (pass `--check` to query GitHub release tags). |
 | `zing update [--check \| --apply]` | Checks `HEAD /releases/latest` (zero REST API limits), detects `apt`/`homebrew`/`standalone`, shows the right upgrade command, and applies SHA-256-verified standalone `.deb` updates without overwriting package-manager binaries. |
 | `zing diff-context` | Prints `git diff` hunks with exact line numbers and the enclosing function or class name. |

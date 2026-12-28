@@ -52,6 +52,7 @@ struct KbDoc {
     freshness_days: i64,
     summary: String,
     refs: Vec<String>,
+    source_convs: Vec<String>,
     body: String,
     est_tokens: usize,
     sections: Vec<Section>,
@@ -93,14 +94,15 @@ pub fn run(args: &[String]) -> ExitCode {
         };
     }
 
-    // 0. Zero-token local transcript research harvester bypasses external backend_cmd.
-    if forwarded[0] == "harvest" {
-        return cmd_harvest(&forwarded[1..]);
-    }
-
     let cfg_path = config_override
         .or_else(|| env::var("ZING_KB_CONFIG").ok().map(|s| expand_tilde(&s)))
         .or_else(|| user_config_dir().map(|d| d.join("kb.toml")));
+
+    // 0. Zero-token local transcript research harvester bypasses external backend_cmd.
+    if forwarded[0] == "harvest" {
+        return cmd_harvest(&forwarded[1..], cfg_path.as_deref());
+    }
+
     let cfg = load_kb_config(cfg_path.as_deref());
 
     // 1. Delegate to configured external backend unless --builtin was requested.
@@ -196,7 +198,7 @@ SUBCOMMANDS:
   refs <id>                               Print referenced source docs and check existence
   stale [--days <N>]                      List docs exceeding freshness TTL or unverified
   status                                  Show active KB config, backend, and counts
-  harvest [--days <N>] [--min-web <N>] [--limit <N>] [--all] [--json] [--brain-dir <dir>]
+  harvest [--days <N>] [--min-web <N>] [--limit <N>] [--all] [--include-captured] [--json] [--brain-dir <dir>]
                                           Extract research-only shortlist from logs (0 LLM tokens)"
     );
 }
@@ -397,6 +399,18 @@ fn parse_kb_doc(id: String, path: PathBuf, raw: &str, default_ttl_days: i64) -> 
         .filter(|&n| n > 0)
         .unwrap_or(default_ttl_days);
     let mut refs = fm_lists.get("refs").cloned().unwrap_or_default();
+    let mut source_convs: Vec<String> = Vec::new();
+    for raw_sc in fm_map
+        .get("source_conv")
+        .into_iter()
+        .chain(fm_lists.get("source_conv").into_iter().flatten())
+        .chain(fm_lists.get("source_convs").into_iter().flatten())
+    {
+        let norm = raw_sc.trim().to_ascii_lowercase();
+        if !norm.is_empty() && !source_convs.contains(&norm) {
+            source_convs.push(norm);
+        }
+    }
 
     let body_lines = &lines[fm_end..];
     let body = body_lines.join("\n");
@@ -426,6 +440,7 @@ fn parse_kb_doc(id: String, path: PathBuf, raw: &str, default_ttl_days: i64) -> 
         freshness_days,
         summary,
         refs,
+        source_convs,
         body,
         est_tokens,
         sections,
@@ -445,9 +460,24 @@ fn parse_frontmatter(
     };
     let end = close_idx + 1;
     let mut current_list_key: Option<String> = None;
+    let mut current_folded_key: Option<String> = None;
 
     for line in &lines[1..end] {
+        let is_indented = line.starts_with(' ') || line.starts_with('\t');
         let trimmed = line.trim();
+        if let Some(ref fkey) = current_folded_key {
+            if is_indented {
+                if !trimmed.is_empty() {
+                    let entry = scalars.entry(fkey.clone()).or_default();
+                    if !entry.is_empty() {
+                        entry.push(' ');
+                    }
+                    entry.push_str(trimmed);
+                }
+                continue;
+            }
+            current_folded_key = None;
+        }
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -468,6 +498,8 @@ fn parse_frontmatter(
         let val = v.trim();
         if val.is_empty() {
             current_list_key = Some(key);
+        } else if matches!(val, ">-" | ">" | "|-" | "|") {
+            current_folded_key = Some(key);
         } else if val.starts_with('[') && val.ends_with(']') {
             let items: Vec<String> = val[1..val.len() - 1]
                 .split(',')
@@ -1145,6 +1177,7 @@ struct HarvestOptions {
     min_web: usize,
     limit: usize,
     include_all: bool,
+    include_captured: bool,
     json_out: bool,
     brain_dir: Option<PathBuf>,
 }
@@ -1152,6 +1185,7 @@ struct HarvestOptions {
 struct HarvestSummary {
     total_recent: usize,
     kept: usize,
+    skipped_captured: usize,
     folded_subagents: usize,
     total_artifacts: usize,
     total_web: usize,
@@ -1182,12 +1216,13 @@ fn resolve_harvest_brain_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
     None
 }
 
-fn cmd_harvest(args: &[String]) -> ExitCode {
+fn cmd_harvest(args: &[String], cfg_path: Option<&Path>) -> ExitCode {
     let mut opts = HarvestOptions {
         days: 7,
         min_web: 2,
         limit: 30,
         include_all: false,
+        include_captured: false,
         json_out: false,
         brain_dir: None,
     };
@@ -1233,6 +1268,10 @@ fn cmd_harvest(args: &[String]) -> ExitCode {
                 opts.include_all = true;
                 i += 1;
             }
+            "--include-captured" => {
+                opts.include_captured = true;
+                i += 1;
+            }
             "--json" => {
                 opts.json_out = true;
                 i += 1;
@@ -1263,12 +1302,28 @@ fn cmd_harvest(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let captured_ids: HashSet<String> = if opts.include_captured {
+        HashSet::new()
+    } else {
+        let cfg = load_kb_config(cfg_path);
+        load_all_docs(&cfg.sources, cfg.default_ttl_days)
+            .into_iter()
+            .flat_map(|d| d.source_convs)
+            .collect()
+    };
+
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let cutoff = now_secs.saturating_sub(opts.days.saturating_mul(86_400));
-    let summary = harvest_brain_dir(&brain_dir, cutoff, opts.min_web, opts.include_all);
+    let summary = harvest_brain_dir(
+        &brain_dir,
+        cutoff,
+        opts.min_web,
+        opts.include_all,
+        &captured_ids,
+    );
 
     if opts.json_out {
         print_harvest_json(&opts, &summary);
@@ -1278,11 +1333,21 @@ fn cmd_harvest(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn is_captured_conv(conv_id: &str, captured: &HashSet<String>) -> bool {
+    if captured.is_empty() {
+        return false;
+    }
+    let low = conv_id.to_ascii_lowercase();
+    let short = low.get(..8).unwrap_or(&low);
+    captured.contains(&low) || captured.contains(short)
+}
+
 fn harvest_brain_dir(
     brain_dir: &Path,
     cutoff_secs: u64,
     min_web: usize,
     include_all: bool,
+    captured: &HashSet<String>,
 ) -> HarvestSummary {
     let mut convs: BTreeMap<String, HarvestConv> = BTreeMap::new();
     let mut parent_of: HashMap<String, String> = HashMap::new();
@@ -1378,10 +1443,19 @@ fn harvest_brain_dir(
         }
     }
 
-    // 3. Keep only conversations carrying real research signals and sort newest-first.
+    // 3. Filter out already-captured KB cards, keep real research signals, sort newest-first.
+    let mut skipped_captured = 0usize;
     let mut items: Vec<HarvestConv> = convs
         .into_values()
         .filter(|c| !c.artifacts.is_empty() || c.web_queries.len() >= min_web)
+        .filter(|c| {
+            if is_captured_conv(&c.conv_id, captured) {
+                skipped_captured += 1;
+                false
+            } else {
+                true
+            }
+        })
         .collect();
     items.sort_by(|a, b| {
         b.mtime_secs
@@ -1398,6 +1472,7 @@ fn harvest_brain_dir(
     HarvestSummary {
         total_recent,
         kept,
+        skipped_captured,
         folded_subagents: folded_ids.len(),
         total_artifacts,
         total_web,
@@ -1492,7 +1567,7 @@ fn scan_transcript_stream(
                 }
             }
         }
-        if line.contains("conversationId") {
+        if line.contains("conversationId") || line.contains("conversation_id") {
             for uuid in extract_child_uuids(&line, &conv.conv_id) {
                 parent_of
                     .entry(uuid)
@@ -1602,19 +1677,21 @@ fn parse_json_string_literal(s: &str) -> Option<(String, usize)> {
 
 fn extract_child_uuids(line: &str, self_id: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut pos = 0usize;
-    while let Some(rel) = line[pos..].find("conversationId") {
-        let after = pos + rel + "conversationId".len();
-        let slice = &line[after..line.len().min(after + 120)];
-        for w_start in 0..slice.len().saturating_sub(35) {
-            if let Some(cand) = slice.get(w_start..w_start + 36) {
-                if is_uuid_36(cand) && cand != self_id && !out.iter().any(|x| x == cand) {
-                    out.push(cand.to_string());
-                    break;
+    for key in ["conversationId", "conversation_id"] {
+        let mut pos = 0usize;
+        while let Some(rel) = line[pos..].find(key) {
+            let after = pos + rel + key.len();
+            let slice = &line[after..line.len().min(after + 120)];
+            for w_start in 0..slice.len().saturating_sub(35) {
+                if let Some(cand) = slice.get(w_start..w_start + 36) {
+                    if is_uuid_36(cand) && cand != self_id && !out.iter().any(|x| x == cand) {
+                        out.push(cand.to_string());
+                        break;
+                    }
                 }
             }
+            pos = after;
         }
-        pos = after;
     }
     out
 }
@@ -1638,8 +1715,13 @@ fn is_uuid_36(s: &str) -> bool {
 
 fn print_harvest_text(opts: &HarvestOptions, summary: &HarvestSummary) {
     let shown = summary.items.len().min(opts.limit);
+    let captured_note = if summary.skipped_captured > 0 {
+        format!(", {} already in KB", summary.skipped_captured)
+    } else {
+        String::new()
+    };
     println!(
-        "[zing kb harvest --days {}] scanned {} transcripts -> {}/{} research topics ({} subagents folded, {} artifacts, {} web queries) [0 LLM tokens]",
+        "[zing kb harvest --days {}] scanned {} transcripts -> {}/{} research topics ({} subagents folded{captured_note}, {} artifacts, {} web queries) [0 LLM tokens]",
         opts.days,
         summary.total_recent,
         shown,
@@ -1711,10 +1793,11 @@ fn json_escape(s: &str) -> String {
 fn print_harvest_json(opts: &HarvestOptions, summary: &HarvestSummary) {
     let shown = &summary.items[..summary.items.len().min(opts.limit)];
     print!(
-        "{{\"days\":{},\"scanned\":{},\"kept\":{},\"folded_subagents\":{},\"total_artifacts\":{},\"total_web\":{},\"items\":[",
+        "{{\"days\":{},\"scanned\":{},\"kept\":{},\"skipped_captured\":{},\"folded_subagents\":{},\"total_artifacts\":{},\"total_web\":{},\"items\":[",
         opts.days,
         summary.total_recent,
         summary.kept,
+        summary.skipped_captured,
         summary.folded_subagents,
         summary.total_artifacts,
         summary.total_web
@@ -1907,7 +1990,8 @@ Close handles only after unseal completes.
         )
         .unwrap();
 
-        let filtered = harvest_brain_dir(&root, 0, 2, false);
+        let empty = HashSet::new();
+        let filtered = harvest_brain_dir(&root, 0, 2, false, &empty);
         assert_eq!(filtered.total_recent, 3);
         assert_eq!(filtered.folded_subagents, 1);
         assert_eq!(filtered.items.len(), 1);
@@ -1919,8 +2003,63 @@ Close handles only after unseal completes.
         assert_eq!(item.artifacts[0].title, "Apache 2.4 Source Audit");
         assert_eq!(item.web_queries, vec!["\"http2 rapid reset\" rfc 9113"]);
 
-        let all = harvest_brain_dir(&root, 0, 1, true);
+        let all = harvest_brain_dir(&root, 0, 1, true, &empty);
         assert_eq!(all.items.len(), 2);
+
+        // Filtering via 8-char source_conv prefix skips already-captured conversations.
+        let captured: HashSet<String> = ["11111111".to_string()].into_iter().collect();
+        let skipped = harvest_brain_dir(&root, 0, 2, false, &captured);
+        assert_eq!(skipped.skipped_captured, 1);
+        assert!(skipped.items.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_folded_yaml_summary_and_folds_swarm_conversation_id() {
+        let raw = "---\ntitle: \"Folded Test\"\nsource_conv: abcdef12\nsummary: >-\n  First line of\n  folded summary.\n---\n## Body\nHi.\n";
+        let doc = parse_kb_doc(
+            "arch/folded".to_string(),
+            PathBuf::from("/kb/arch/folded.md"),
+            raw,
+            180,
+        );
+        assert_eq!(doc.summary, "First line of folded summary.");
+        assert_eq!(doc.source_convs, vec!["abcdef12"]);
+
+        let root = env::temp_dir().join(format!(
+            "zing-kb-swarm-fold-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let coord = "aaaaaaaa-1111-1111-1111-111111111111";
+        let worker = "bbbbbbbb-2222-2222-2222-222222222222";
+        fs::create_dir_all(root.join(coord).join(".system_generated/logs")).unwrap();
+        fs::create_dir_all(root.join(worker).join(".system_generated/logs")).unwrap();
+        fs::write(
+            root.join(coord)
+                .join(".system_generated/logs/transcript.jsonl"),
+            format!(
+                "{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Research passkeys</USER_REQUEST>\"}}\n\
+                 {{\"type\":\"GENERIC\",\"content\":\"{{\\\"status\\\":\\\"added\\\",\\\"conversation_id\\\":\\\"{worker}\\\"}}\"}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join(worker)
+                .join(".system_generated/logs/transcript.jsonl"),
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"search_web","args":{"query":"webauthn prf"}},{"name":"search_web","args":{"query":"ctap2 strongbox"}}]}"#,
+        )
+        .unwrap();
+
+        let empty = HashSet::new();
+        let res = harvest_brain_dir(&root, 0, 2, false, &empty);
+        assert_eq!(res.folded_subagents, 1);
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].conv_id, coord);
+        assert_eq!(res.items[0].web_queries.len(), 2);
 
         let _ = fs::remove_dir_all(&root);
     }
