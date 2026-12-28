@@ -1856,16 +1856,7 @@ fn tsv_sanitize(s: &str) -> String {
 }
 
 fn cache_base_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("zing"));
-        }
-    }
-    env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|h| PathBuf::from(h).join(".cache").join("zing"))
+    crate::config::user_cache_dir()
 }
 
 impl AuditCache {

@@ -39,6 +39,8 @@ pub struct ZingConfig {
     pub skills_catalogs: Vec<PathBuf>,
     /// Optional custom path to a public-leak blocklist file for `zing skill-audit --public`.
     pub blocklist_file: Option<PathBuf>,
+    /// Marks this repository as public (used by `zing libs check` to block private library deps).
+    pub public: bool,
     /// Verification commands keyed by changed file category (`{files}` placeholder supported).
     pub verify_php: Vec<String>,
     pub verify_phtml: Vec<String>,
@@ -51,18 +53,122 @@ pub struct ZingConfig {
     pub offload: OffloadConfig,
 }
 
-/// Resolve the user's XDG/home config directory for `zing` (`$XDG_CONFIG_HOME/zing` or `~/.config/zing`).
+/// Resolve the user's home directory across Unix, macOS, and Windows.
+pub fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(p) = env_non_empty("USERPROFILE") {
+            return Some(PathBuf::from(p));
+        }
+        if let (Some(drive), Some(path)) = (env_non_empty("HOMEDRIVE"), env_non_empty("HOMEPATH")) {
+            return Some(PathBuf::from(format!("{drive}{path}")));
+        }
+        env_non_empty("HOME").map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        env_non_empty("HOME").map(PathBuf::from)
+    }
+}
+
+/// Resolve the user's config directory for `zing` across Linux, macOS, and Windows:
+/// `$ZING_CONFIG_DIR` -> Windows `%APPDATA%\zing` -> `$XDG_CONFIG_HOME/zing` ->
+/// macOS `~/Library/Application Support/zing` -> Unix `~/.config/zing`.
 pub fn user_config_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("zing"));
+    if let Some(dir) = env_non_empty("ZING_CONFIG_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = env_non_empty("APPDATA") {
+            return Some(PathBuf::from(appdata).join("zing"));
+        }
+        return user_home_dir().map(|h| h.join("AppData").join("Roaming").join("zing"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = env_non_empty("XDG_CONFIG_HOME") {
+            return Some(PathBuf::from(xdg).join("zing"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return user_home_dir()
+                .map(|h| h.join("Library").join("Application Support").join("zing"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            user_home_dir().map(|h| h.join(".config").join("zing"))
         }
     }
-    env::var("HOME")
+}
+
+/// Resolve the user's cache directory for `zing` across Linux, macOS, and Windows:
+/// `$ZING_CACHE_DIR` -> Windows `%LOCALAPPDATA%\zing\cache` -> `$XDG_CACHE_HOME/zing` ->
+/// macOS `~/Library/Caches/zing` -> Unix `~/.cache/zing`.
+pub fn user_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = env_non_empty("ZING_CACHE_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = env_non_empty("LOCALAPPDATA") {
+            return Some(PathBuf::from(local).join("zing").join("cache"));
+        }
+        return env_non_empty("TEMP").map(|t| PathBuf::from(t).join("zing"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = env_non_empty("XDG_CACHE_HOME") {
+            return Some(PathBuf::from(xdg).join("zing"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return user_home_dir().map(|h| h.join("Library").join("Caches").join("zing"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            user_home_dir().map(|h| h.join(".cache").join("zing"))
+        }
+    }
+}
+
+/// Resolve the user's data directory for `zing` across Linux, macOS, and Windows:
+/// `$ZING_DATA_DIR` -> Windows `%LOCALAPPDATA%\zing\data` -> `$XDG_DATA_HOME/zing` ->
+/// macOS `~/Library/Application Support/zing` -> Unix `~/.local/share/zing`.
+#[allow(dead_code)]
+pub fn user_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = env_non_empty("ZING_DATA_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = env_non_empty("LOCALAPPDATA") {
+            return Some(PathBuf::from(local).join("zing").join("data"));
+        }
+        return user_home_dir().map(|h| h.join("AppData").join("Local").join("zing").join("data"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = env_non_empty("XDG_DATA_HOME") {
+            return Some(PathBuf::from(xdg).join("zing"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return user_home_dir()
+                .map(|h| h.join("Library").join("Application Support").join("zing"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            user_home_dir().map(|h| h.join(".local").join("share").join("zing"))
+        }
+    }
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    env::var(key)
         .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|h| PathBuf::from(h).join(".config").join("zing"))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Load `.zing.toml` from `project_dir` (layered over `~/.config/zing/config.toml` and
@@ -184,6 +290,11 @@ fn apply_kv_toml(raw: &str, default_section: &str, cfg: &mut ZingConfig) {
                     cfg.blocklist_file = Some(expand_tilde(&s));
                 }
             }
+            (_, "public") => {
+                if let Some(b) = parse_toml_bool(val) {
+                    cfg.public = b;
+                }
+            }
             (_, "skills_catalog" | "skills_catalogs") => {
                 for item in parse_toml_string_array(val) {
                     let p = expand_tilde(&item);
@@ -255,12 +366,24 @@ fn apply_kv_toml(raw: &str, default_section: &str, cfg: &mut ZingConfig) {
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Ok(home) = env::var("HOME") {
-            return PathBuf::from(home).join(rest);
+    if path == "~" {
+        if let Some(home) = user_home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        if let Some(home) = user_home_dir() {
+            return home.join(rest);
         }
     }
     PathBuf::from(path)
+}
+
+pub(crate) fn parse_toml_bool(val: &str) -> Option<bool> {
+    match val.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
 }
 
 pub(crate) fn strip_inline_comment(line: &str) -> &str {
@@ -353,6 +476,7 @@ mod tests {
 # Example repo config
 probe_cmd = "my-cli probe --static" # inline comment
 guest_probe_cmd = "my-cli probe --guest"
+public = true
 skills_catalog = ["/opt/skills", "~/my-skills"]
 blocklist_file = "~/custom-deny.txt"
 verify_php = ["php -l {files}", "zing code-audit --diff ."]
@@ -366,6 +490,7 @@ cargo_jobs = 16
         apply_kv_toml(raw, "", &mut cfg);
         assert_eq!(cfg.probe_cmd.as_deref(), Some("my-cli probe --static"));
         assert_eq!(cfg.guest_probe_cmd.as_deref(), Some("my-cli probe --guest"));
+        assert!(cfg.public);
         assert_eq!(cfg.skills_catalogs.len(), 2);
         assert!(cfg.blocklist_file.is_some());
         assert_eq!(cfg.verify_php.len(), 2);
@@ -375,5 +500,21 @@ cargo_jobs = 16
             Some("PATH=\"$HOME/.cargo/bin:$PATH\"")
         );
         assert_eq!(cfg.offload.cargo_jobs, Some(16));
+    }
+
+    #[test]
+    fn resolves_os_dirs_and_expands_tilde_variants() {
+        assert_eq!(parse_toml_bool("true"), Some(true));
+        assert_eq!(parse_toml_bool("false"), Some(false));
+        assert_eq!(parse_toml_bool("maybe"), None);
+        if let Some(home) = user_home_dir() {
+            assert_eq!(expand_tilde("~"), home);
+            assert_eq!(expand_tilde("~/notes"), home.join("notes"));
+            assert_eq!(expand_tilde("~\\notes"), home.join("notes"));
+        }
+        assert_eq!(expand_tilde("/abs/path"), PathBuf::from("/abs/path"));
+        assert!(user_config_dir().is_some());
+        assert!(user_cache_dir().is_some());
+        assert!(user_data_dir().is_some());
     }
 }

@@ -13,6 +13,10 @@ mod hook;
 #[cfg(feature = "core")]
 mod impact;
 #[cfg(feature = "core")]
+mod kb;
+#[cfg(feature = "core")]
+mod libs;
+#[cfg(feature = "core")]
 mod map;
 #[cfg(feature = "core")]
 mod offload;
@@ -61,6 +65,8 @@ USAGE:
   zing verify [--diff | --all] [--raw] [--max-bytes <N>] [dir]
   zing wait <--tcp host:port | --http http://url> [--expect 200|2xx] [--timeout <sec>]
   zing offload [--local] [--dry-run] [--raw] [--cmd <shell>] [--pull <rel>] [--target <name>] [dir]
+  zing kb <index|search|tags|peek|get|refs|stale|status|harvest> [--builtin] [--config <file>] [args...]
+  zing libs <list|search|check> [--config <file>] [args...]
   zing snap [--hook] [--full] [--max-bytes <N>] [dir]
   zing hook <session-start|pre-invocation|pre-tool-use>
   zing tools [--check]
@@ -84,6 +90,8 @@ SUBCOMMANDS:
   verify        Auto-detect changed files and run mapped checks in parallel (1-shot scorecard)
   wait          Exponential-backoff TCP/HTTP readiness poller (replaces sleep loops)
   offload       Config-driven remote build offloader with secret/cache excludes and local fallback
+  kb            Token-lean Markdown knowledge-base index (pluggable backend_cmd, BM25, 0-tok harvest)
+  libs          Local public/private library registry, search, and anti-leak dependency check
   snap          Print workspace/git snapshot (--hook emits 0-token micro-pulse when clean)
   hook          Sub-2ms Antigravity lifecycle hooks (session-start, pre-invocation, pre-tool-use)
   tools         List built-in companion CLIs and user tools.toml entries (--check checks releases)
@@ -201,6 +209,26 @@ fn main() -> ExitCode {
             #[cfg(not(feature = "core"))]
             {
                 feature_disabled("offload", "core")
+            }
+        }
+        "kb" => {
+            #[cfg(feature = "core")]
+            {
+                kb::run(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("kb", "core")
+            }
+        }
+        "libs" => {
+            #[cfg(feature = "core")]
+            {
+                libs::run(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("libs", "core")
             }
         }
         "snap" | "snapshot" => {
