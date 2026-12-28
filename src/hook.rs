@@ -16,6 +16,8 @@ use std::process::ExitCode;
 
 const DEFAULT_CTX_WARN_1: u64 = 120_000;
 const DEFAULT_CTX_WARN_2: u64 = 200_000;
+const DEFAULT_ORCH_CTX_WARN: u64 = 150_000;
+const MID_TURN_GAUGE_STRIDE: u32 = 8;
 const CTX_RESET_BELOW: u64 = 80_000;
 const MAX_UNBOUNDED_READ_BYTES: u64 = 24 * 1024;
 const MAX_UNBOUNDED_STEP_LOG_BYTES: u64 = 20 * 1024;
@@ -80,32 +82,41 @@ fn handle_session_start(stdin_bytes: &[u8]) -> String {
     }
 }
 
-/// Fast-path byte check: returns true only when `"invocationNum":0` (or absent on first call).
-fn is_turn_start_invocation(raw: &[u8]) -> bool {
+/// Extract `"invocationNum"` as `u32`; returns `Some(0)` when absent (first call).
+fn parse_invocation_num(raw: &[u8]) -> Option<u32> {
     let key = b"\"invocationNum\"";
     let Some(pos) = raw.windows(key.len()).position(|w| w == key) else {
-        return true;
+        return Some(0);
     };
     let mut i = pos + key.len();
     while i < raw.len() && matches!(raw[i], b' ' | b'\t' | b'\r' | b'\n' | b':') {
         i += 1;
     }
-    if i >= raw.len() {
-        return false;
+    let start = i;
+    while i < raw.len() && raw[i].is_ascii_digit() {
+        i += 1;
     }
-    // Accept only exact literal `0` followed by non-digit
-    raw[i] == b'0' && (i + 1 == raw.len() || !raw[i + 1].is_ascii_digit())
+    if i == start {
+        return None;
+    }
+    std::str::from_utf8(&raw[start..i])
+        .ok()?
+        .parse::<u32>()
+        .ok()
 }
 
 fn handle_pre_invocation(stdin_bytes: &[u8]) -> String {
-    // 1. Sub-millisecond fast path: skip every mid-turn tool-loop invocation
-    if !is_turn_start_invocation(stdin_bytes) {
+    // 1. Sub-millisecond fast path: skip off-stride mid-turn tool-loop invocations
+    let inv = parse_invocation_num(stdin_bytes).unwrap_or(1);
+    let is_turn_start = inv == 0;
+    let check_gauge_mid_turn = inv > 0 && inv.is_multiple_of(MID_TURN_GAUGE_STRIDE);
+    if !is_turn_start && !check_gauge_mid_turn {
         return "{}".to_string();
     }
 
     let mut notices: Vec<String> = Vec::new();
-    // Skip detached spawn and real user cache reads inside unit tests.
-    if !cfg!(test) {
+    // Skip detached spawn and real user cache reads inside unit tests or mid-turn checks.
+    if is_turn_start && !cfg!(test) {
         crate::tools::maybe_spawn_bg_update_check();
         if let Some(note) = crate::tools::pending_update_notice() {
             notices.push(note);
@@ -115,7 +126,7 @@ fn handle_pre_invocation(stdin_bytes: &[u8]) -> String {
         }
     }
 
-    // 2. Context-gauge check (emits strictly human-visible 0-token markdown)
+    // 2. Context-gauge check (emits strictly human-visible 0-token markdown, debounced via state)
     if let Some(gauge) = evaluate_context_gauge(stdin_bytes) {
         notices.push(gauge);
     }
@@ -138,7 +149,7 @@ fn evaluate_context_gauge(stdin_bytes: &[u8]) -> Option<String> {
         return None;
     };
     let tr_path = get_str(&fields, "transcriptPath").filter(|s| !s.is_empty())?;
-    let ctx_tokens = read_latest_context_tokens(Path::new(tr_path))?;
+    let (ctx_tokens, is_orchestrator) = read_latest_context_info(Path::new(tr_path))?;
 
     let warn_1 = env::var("ZING_CTX_WARN_1")
         .ok()
@@ -148,8 +159,12 @@ fn evaluate_context_gauge(stdin_bytes: &[u8]) -> Option<String> {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(DEFAULT_CTX_WARN_2);
+    let orch_warn = env::var("ZING_ORCH_CTX_WARN")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ORCH_CTX_WARN);
 
-    let bucket = if ctx_tokens >= warn_2 {
+    let bucket = if ctx_tokens >= warn_2 || (is_orchestrator && ctx_tokens >= orch_warn) {
         2u8
     } else if ctx_tokens >= warn_1 {
         1u8
@@ -185,7 +200,11 @@ fn evaluate_context_gauge(stdin_bytes: &[u8]) -> Option<String> {
     }
 
     let k = ctx_tokens / 1000;
-    if bucket == 2 {
+    if bucket == 2 && is_orchestrator {
+        Some(format!(
+            "> **Context gauge: ~{k}k tokens (Orchestrator).** Dual-cache TTL busts spike above 150k across plan/execute switches — run `/compact` or start a fresh session."
+        ))
+    } else if bucket == 2 {
         Some(format!(
             "> **Context gauge: ~{k}k tokens.** Run `/compact` or start a fresh session before an idle break to avoid large KV-cache rebuilds."
         ))
@@ -196,8 +215,8 @@ fn evaluate_context_gauge(stdin_bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// Reverse-seek the trailing 16 KB of `transcriptPath` to read the newest `input_tokens + cache_read_tokens`.
-fn read_latest_context_tokens(path: &Path) -> Option<u64> {
+/// Reverse-seek the trailing 16 KB of `transcriptPath` to read the newest context size and model mode.
+fn read_latest_context_info(path: &Path) -> Option<(u64, bool)> {
     let mut f = File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let start = len.saturating_sub(16 * 1024);
@@ -213,7 +232,9 @@ fn read_latest_context_tokens(path: &Path) -> Option<u64> {
         let cache = extract_json_u64_bytes(line, b"\"cache_read_tokens\"").unwrap_or(0);
         let total = inp.saturating_add(cache);
         if total > 0 {
-            return Some(total);
+            let is_orch = contains_ascii_ci(line, b"orchestrator")
+                || contains_ascii_ci(line, b"flash-worker");
+            return Some((total, is_orch));
         }
     }
     None
@@ -221,6 +242,14 @@ fn read_latest_context_tokens(path: &Path) -> Option<u64> {
 
 fn contains_sub(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn contains_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
+    hay.windows(needle_lower.len()).any(|w| {
+        w.iter()
+            .zip(needle_lower)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
 }
 
 fn extract_json_u64_bytes(line: &[u8], key: &[u8]) -> Option<u64> {
@@ -356,7 +385,7 @@ pub(crate) fn maybe_rewrite_rtk(cmd: &str) -> Option<String> {
             return None;
         }
     }
-    let segments: Vec<&str> = t.split("&&").map(str::trim).collect();
+    let segments = split_and_chains_unquoted(t)?;
     if segments.is_empty()
         || segments.len() > MAX_CHAIN_SEGMENTS
         || segments.iter().any(|s| s.is_empty())
@@ -396,9 +425,64 @@ pub(crate) fn maybe_rewrite_rtk(cmd: &str) -> Option<String> {
     }
 }
 
+/// Split `&&` only outside single/double quotes (fails open with `None` on unbalanced quotes).
+fn split_and_chains_unquoted(t: &str) -> Option<Vec<&str>> {
+    let bytes = t.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            match b {
+                b'\\' => escaped = true,
+                b'"' => in_double = false,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => escaped = true,
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                segments.push(t[start..i].trim());
+                i += 2;
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if in_single || in_double || escaped {
+        return None;
+    }
+    segments.push(t[start..].trim());
+    Some(segments)
+}
+
 fn should_rewrite_segment(t: &str, cwd: Option<&Path>) -> bool {
     for prefix in [
-        "rtk ", "zing ", "gfast ", "wa ", "sudo ", "ssh ", "rsync ", "scp ",
+        "rtk ", "zing ", "gfast ", "wa ", "sudo ", "ssh ", "rsync ", "scp ", "bash ", "sh ",
     ] {
         if t.starts_with(prefix) {
             return false;
@@ -675,13 +759,14 @@ mod tests {
 
     #[test]
     fn fast_path_invocation_num_gate() {
-        assert!(is_turn_start_invocation(
-            br#"{"invocationNum":0,"conversationId":"a"}"#
-        ));
-        assert!(is_turn_start_invocation(br#"{"invocationNum": 0}"#));
-        assert!(!is_turn_start_invocation(br#"{"invocationNum":1}"#));
-        assert!(!is_turn_start_invocation(br#"{"invocationNum":12}"#));
-        assert!(is_turn_start_invocation(br#"{"conversationId":"a"}"#));
+        assert_eq!(
+            parse_invocation_num(br#"{"invocationNum":0,"conversationId":"a"}"#),
+            Some(0)
+        );
+        assert_eq!(parse_invocation_num(br#"{"invocationNum": 0}"#), Some(0));
+        assert_eq!(parse_invocation_num(br#"{"invocationNum":1}"#), Some(1));
+        assert_eq!(parse_invocation_num(br#"{"invocationNum":12}"#), Some(12));
+        assert_eq!(parse_invocation_num(br#"{"conversationId":"a"}"#), Some(0));
     }
 
     #[test]
@@ -898,6 +983,106 @@ mod tests {
         assert_eq!(
             handle_pre_tool_use(payload.as_bytes()),
             "{\"decision\":\"allow\"}"
+        );
+    }
+
+    #[test]
+    fn context_gauge_fires_mid_turn_on_stride_and_skips_off_stride() {
+        let tmp = env::temp_dir().join("zing-hook-ctx-stride-test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let tr = tmp.join("transcript.jsonl");
+        let write_tr = |inp: u64, cache: u64| {
+            fs::write(
+                &tr,
+                format!("{{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":{inp},\"cache_read_tokens\":{cache}}}\n"),
+            )
+            .unwrap();
+        };
+        let make_payload = |inv: u32| {
+            format!(
+                "{{\"hookEventName\":\"PreInvocation\",\"invocationNum\":{inv},\"transcriptPath\":\"{}\",\"artifactDirectoryPath\":\"{}\"}}",
+                tr.display(),
+                tmp.display()
+            )
+        };
+
+        write_tr(50_000, 80_000); // 130k -> bucket 1
+        assert_eq!(handle_pre_invocation(make_payload(2).as_bytes()), "{}");
+        let on_stride = handle_pre_invocation(make_payload(8).as_bytes());
+        assert!(on_stride.contains("user_markdown"));
+        assert!(on_stride.contains("130k"));
+        assert_eq!(handle_pre_invocation(make_payload(16).as_bytes()), "{}");
+
+        write_tr(10_000, 200_000); // 210k -> bucket 2
+        let second = handle_pre_invocation(make_payload(16).as_bytes());
+        assert!(second.contains("210k"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn context_gauge_warns_earlier_for_orchestrator_models() {
+        let tmp = env::temp_dir().join("zing-hook-ctx-orch-test");
+        let _ = fs::remove_dir_all(&tmp);
+        let orch_dir = tmp.join("orch");
+        let std_dir = tmp.join("std");
+        fs::create_dir_all(&orch_dir).unwrap();
+        fs::create_dir_all(&std_dir).unwrap();
+
+        let orch_tr = orch_dir.join("transcript.jsonl");
+        fs::write(
+            &orch_tr,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-pro-orchestrator-neon","input_tokens":60000,"cache_read_tokens":100000}
+"#,
+        )
+        .unwrap();
+        let orch_payload = format!(
+            "{{\"hookEventName\":\"PreInvocation\",\"invocationNum\":0,\"transcriptPath\":\"{}\",\"artifactDirectoryPath\":\"{}\"}}",
+            orch_tr.display(),
+            orch_dir.display()
+        );
+        let orch_out = handle_pre_invocation(orch_payload.as_bytes());
+        assert!(orch_out.contains("(Orchestrator)"));
+        assert!(orch_out.contains("Dual-cache TTL"));
+        assert!(orch_out.contains("160k"));
+
+        let std_tr = std_dir.join("transcript.jsonl");
+        fs::write(
+            &std_tr,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":60000,"cache_read_tokens":100000}
+"#,
+        )
+        .unwrap();
+        let std_payload = format!(
+            "{{\"hookEventName\":\"PreInvocation\",\"invocationNum\":0,\"transcriptPath\":\"{}\",\"artifactDirectoryPath\":\"{}\"}}",
+            std_tr.display(),
+            std_dir.display()
+        );
+        let std_out = handle_pre_invocation(std_payload.as_bytes());
+        assert!(!std_out.contains("(Orchestrator)"));
+        assert!(std_out.contains("Consider `/compact` soon"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rtk_does_not_split_quoted_and_chains() {
+        assert!(maybe_rewrite_rtk(
+            "zing offload --cmd 'rustfmt --edition 2021 --check src/lib.rs && cargo test -p foo' /tmp/repo"
+        )
+        .is_none());
+        assert!(maybe_rewrite_rtk(
+            "rustfmt src/lib.rs && zing offload --cmd 'rustfmt --check src/lib.rs && cargo test' /tmp/repo"
+        )
+        .is_none());
+        assert!(maybe_rewrite_rtk("ssh host 'cd /app && cargo test'").is_none());
+        assert!(maybe_rewrite_rtk("bash -lc \"cd /app && git diff\"").is_none());
+        assert_eq!(
+            maybe_rewrite_rtk(
+                "cd /tmp/repo && cargo test && zing offload --cmd 'cargo clippy && cargo test' /tmp/repo"
+            )
+            .as_deref(),
+            Some("cd /tmp/repo && rtk cargo test && zing offload --cmd 'cargo clippy && cargo test' /tmp/repo")
         );
     }
 

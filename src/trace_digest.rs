@@ -53,6 +53,9 @@ struct TraceSummary {
     edit_calls: usize,
     edit_errors: usize,
     cmd_families: BTreeSet<String>,
+    llm_latencies_s: Vec<u64>,
+    cycle_latencies_s: Vec<u64>,
+    active_secs: u64,
     heavy_steps: Vec<(usize, usize, String)>, // (bytes, step_idx, label)
     issues: Vec<String>,
 }
@@ -62,6 +65,15 @@ struct TurnState {
     prev_ctx: u64,
     prev_model: String,
     prev_ts: Option<i64>,
+    awaiting_first_tool_ts: Option<i64>,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct RtkFleetStats {
+    commands: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    saved_tokens: u64,
 }
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -160,7 +172,7 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 fn resolve_default_brain_dir() -> Option<PathBuf> {
-    let home = PathBuf::from(env::var("HOME").ok()?);
+    let home = crate::config::user_home_dir()?;
     for candidate in [
         ".gemini/antigravity-cli/brain",
         ".gemini/antigravity/brain",
@@ -431,6 +443,9 @@ fn run_fleet_digest(brain_dir: &Path, days: u64, top_n: usize, json_out: bool) -
     let mut turn_lens: Vec<usize> = Vec::with_capacity(n_sess);
     let mut first_ctxs: Vec<u64> = Vec::with_capacity(n_sess);
     let mut peak_ctxs: Vec<u64> = Vec::with_capacity(n_sess);
+    let mut all_llm_s: Vec<u64> = Vec::new();
+    let mut all_cycle_s: Vec<u64> = Vec::new();
+    let mut total_active_secs = 0u64;
 
     for s in &sessions {
         user_turns += s.user_turns;
@@ -455,6 +470,9 @@ fn run_fleet_digest(brain_dir: &Path, days: u64, top_n: usize, json_out: bool) -
         dup_reads += s.dup_exact_reads;
         edit_calls += s.edit_calls;
         edit_errs += s.edit_errors;
+        total_active_secs = total_active_secs.saturating_add(s.active_secs);
+        all_llm_s.extend_from_slice(&s.llm_latencies_s);
+        all_cycle_s.extend_from_slice(&s.cycle_latencies_s);
         turn_lens.push(s.planner_calls);
         if s.first_turn_ctx > 0 {
             first_ctxs.push(s.first_turn_ctx);
@@ -473,6 +491,31 @@ fn run_fleet_digest(brain_dir: &Path, days: u64, top_n: usize, json_out: bool) -
     turn_lens.sort_unstable();
     first_ctxs.sort_unstable();
     peak_ctxs.sort_unstable();
+    all_llm_s.sort_unstable();
+    all_cycle_s.sort_unstable();
+
+    let llm_n = all_llm_s.len();
+    let llm_p50_s = pct_u64(&all_llm_s, 50);
+    let llm_p90_s = pct_u64(&all_llm_s, 90);
+    let llm_avg_s = if llm_n > 0 {
+        all_llm_s.iter().copied().sum::<u64>() as f64 / llm_n as f64
+    } else {
+        0.0
+    };
+    let cycle_p50_s = pct_u64(&all_cycle_s, 50);
+    let cycle_avg_s = if !all_cycle_s.is_empty() {
+        all_cycle_s.iter().copied().sum::<u64>() as f64 / all_cycle_s.len() as f64
+    } else {
+        0.0
+    };
+    let active_hours = total_active_secs as f64 / 3600.0;
+
+    let rtk = query_rtk_fleet_stats(days, cutoff);
+    let rtk_savings_pct = if rtk.input_tokens > 0 {
+        100.0 * rtk.saved_tokens as f64 / rtk.input_tokens as f64
+    } else {
+        0.0
+    };
 
     let total_all_in = in_tok.saturating_add(cache_tok).max(1);
     let cache_pct = 100.0 * cache_tok as f64 / total_all_in as f64;
@@ -516,14 +559,18 @@ fn run_fleet_digest(brain_dir: &Path, days: u64, top_n: usize, json_out: bool) -
             .join(",");
         let _ = writeln!(
             w,
-            "{{\"window\":\"{label_days}\",\"sessions\":{n_sess},\"user_turns\":{user_turns},\"planner_calls\":{planner_calls},\"uncached_in\":{in_tok},\"cache_read\":{cache_tok},\"output_tokens\":{out_tok},\"turn1_ctx_p50\":{},\"turn1_ctx_p90\":{},\"peak_ctx_p25\":{},\"peak_ctx_p50\":{},\"peak_ctx_p75\":{},\"peak_ctx_p90\":{},\"peak_ctx_max\":{},\"cache_busts\":{{\"total\":{cache_busts},\"tokens\":{cache_bust_tok},\"model_switch\":{bust_model_switch},\"model_switch_tokens\":{bust_model_switch_tok},\"ctx_drop\":{bust_ctx_drop},\"ctx_drop_tokens\":{bust_ctx_drop_tok},\"idle_gap\":{bust_idle_gap},\"idle_gap_tokens\":{bust_idle_gap_tok},\"prefix_shift\":{bust_prefix_shift},\"prefix_shift_tokens\":{bust_prefix_shift_tok},\"unknown\":{bust_unknown},\"unknown_tokens\":{bust_unknown_tok}}},\"hybrid_cmds\":{hybrid_hits},\"run_cmds\":{run_cmds},\"dup_reads\":{dup_reads},\"edit_errs\":{edit_errs},\"edit_calls\":{edit_calls},\"models\":{{{models_json}}},\"candidates\":[{cands_json}]}}",
+            "{{\"window\":\"{label_days}\",\"sessions\":{n_sess},\"user_turns\":{user_turns},\"planner_calls\":{planner_calls},\"uncached_in\":{in_tok},\"cache_read\":{cache_tok},\"output_tokens\":{out_tok},\"turn1_ctx_p50\":{},\"turn1_ctx_p90\":{},\"peak_ctx_p25\":{},\"peak_ctx_p50\":{},\"peak_ctx_p75\":{},\"peak_ctx_p90\":{},\"peak_ctx_max\":{},\"cache_busts\":{{\"total\":{cache_busts},\"tokens\":{cache_bust_tok},\"model_switch\":{bust_model_switch},\"model_switch_tokens\":{bust_model_switch_tok},\"ctx_drop\":{bust_ctx_drop},\"ctx_drop_tokens\":{bust_ctx_drop_tok},\"idle_gap\":{bust_idle_gap},\"idle_gap_tokens\":{bust_idle_gap_tok},\"prefix_shift\":{bust_prefix_shift},\"prefix_shift_tokens\":{bust_prefix_shift_tok},\"unknown\":{bust_unknown},\"unknown_tokens\":{bust_unknown_tok}}},\"hybrid_cmds\":{hybrid_hits},\"run_cmds\":{run_cmds},\"dup_reads\":{dup_reads},\"edit_errs\":{edit_errs},\"edit_calls\":{edit_calls},\"models\":{{{models_json}}},\"candidates\":[{cands_json}],\"speed\":{{\"llm_n\":{llm_n},\"llm_p50_s\":{llm_p50_s},\"llm_p90_s\":{llm_p90_s},\"llm_avg_s\":{llm_avg_s:.2},\"cycle_p50_s\":{cycle_p50_s},\"cycle_avg_s\":{cycle_avg_s:.2},\"active_hours\":{active_hours:.2}}},\"rtk_hook\":{{\"commands\":{},\"input_tokens\":{},\"output_tokens\":{},\"saved_tokens\":{},\"savings_pct\":{rtk_savings_pct:.1}}}}}",
             pct_u64(&first_ctxs, 50),
             pct_u64(&first_ctxs, 90),
             pct_u64(&peak_ctxs, 25),
             pct_u64(&peak_ctxs, 50),
             pct_u64(&peak_ctxs, 75),
             pct_u64(&peak_ctxs, 90),
-            peak_ctxs.last().copied().unwrap_or(0)
+            peak_ctxs.last().copied().unwrap_or(0),
+            rtk.commands,
+            rtk.input_tokens,
+            rtk.output_tokens,
+            rtk.saved_tokens
         );
         let _ = w.flush();
         return ExitCode::SUCCESS;
@@ -554,6 +601,10 @@ fn run_fleet_digest(brain_dir: &Path, days: u64, top_n: usize, json_out: bool) -
     );
     let _ = writeln!(
         w,
+        "  Speed: llm p50={llm_p50_s}s p90={llm_p90_s}s avg={llm_avg_s:.1}s (n={llm_n}) | cycle p50={cycle_p50_s}s avg={cycle_avg_s:.1}s | active={active_hours:.2}h"
+    );
+    let _ = writeln!(
+        w,
         "  Cache busts: {cache_busts} events ({cache_bust_tok} uncached tok, {:.1}% of uncached)",
         100.0 * cache_bust_tok as f64 / in_tok.max(1) as f64
     );
@@ -565,6 +616,13 @@ fn run_fleet_digest(brain_dir: &Path, days: u64, top_n: usize, json_out: bool) -
         w,
         "  Hybrid: {hybrid_hits}/{run_cmds} run_command ({hybrid_pct:.1}%) | dup_reads={dup_reads} | edit_errs={edit_errs}/{edit_calls} ({edit_err_pct:.1}%)"
     );
+    if rtk.commands > 0 {
+        let _ = writeln!(
+            w,
+            "  RTK hook: {} cmds ({} -> {} tok, -{rtk_savings_pct:.1}%, {}t saved)",
+            rtk.commands, rtk.input_tokens, rtk.output_tokens, rtk.saved_tokens
+        );
+    }
 
     if !models.is_empty() {
         let mut mv: Vec<(&String, &usize)> = models.iter().collect();
@@ -652,6 +710,19 @@ fn digest_transcript_file(path: &Path, label: &str, top_n: usize) -> ExitCode {
         summary.output_tokens,
         summary.peak_turn_context
     );
+    if !summary.llm_latencies_s.is_empty() {
+        let mut llm = summary.llm_latencies_s.clone();
+        llm.sort_unstable();
+        let llm_avg = llm.iter().copied().sum::<u64>() as f64 / llm.len() as f64;
+        let _ = writeln!(
+            w,
+            "  Speed: llm p50={}s p90={}s avg={llm_avg:.1}s (n={}) | active={:.1}m",
+            pct_u64(&llm, 50),
+            pct_u64(&llm, 90),
+            llm.len(),
+            summary.active_secs as f64 / 60.0
+        );
+    }
     let _ = writeln!(
         w,
         "  Cache busts: {} events ({} uncached tok) [model_switch={}, ctx_drop={}, idle_gap={}, prefix_shift={}, unknown={}]",
@@ -796,6 +867,101 @@ fn parse_iso8601_secs(raw: &[u8]) -> Option<i64> {
     Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
 }
 
+/// Inverse civil-from-days formula (UTC `YYYY-MM-DD`) matching `parse_iso8601_secs`.
+fn epoch_secs_to_ymd(secs: u64) -> (i64, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    if m <= 2 {
+        y += 1;
+    }
+    (y, m, d)
+}
+
+fn format_utc_ymd(secs: u64) -> String {
+    let (y, m, d) = epoch_secs_to_ymd(secs);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn parse_rtk_daily_json(raw: &[u8], min_date: Option<&str>) -> Option<RtkFleetStats> {
+    let daily_pos = find_bytes(raw, b"\"daily\"")?;
+    let mut i = daily_pos + b"\"daily\"".len();
+    while i < raw.len() && raw[i] != b'[' {
+        i += 1;
+    }
+    if i >= raw.len() {
+        return None;
+    }
+    i += 1;
+
+    let mut stats = RtkFleetStats::default();
+    while i < raw.len() {
+        while i < raw.len() && matches!(raw[i], b' ' | b'\t' | b'\r' | b'\n' | b',') {
+            i += 1;
+        }
+        if i >= raw.len() || raw[i] == b']' {
+            break;
+        }
+        if raw[i] != b'{' {
+            return None;
+        }
+        let end = find_matching_brace(raw, i)?;
+        let entry = &raw[i..=end];
+        let date_ok = match (
+            find_json_str_slice(entry, b"\"date\"").and_then(|d| std::str::from_utf8(d).ok()),
+            min_date,
+        ) {
+            (Some(d), Some(min_d)) => d >= min_d,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if date_ok {
+            stats.commands = stats
+                .commands
+                .saturating_add(find_json_u64(entry, b"\"commands\"").unwrap_or(0));
+            stats.input_tokens = stats
+                .input_tokens
+                .saturating_add(find_json_u64(entry, b"\"input_tokens\"").unwrap_or(0));
+            stats.output_tokens = stats
+                .output_tokens
+                .saturating_add(find_json_u64(entry, b"\"output_tokens\"").unwrap_or(0));
+            stats.saved_tokens = stats
+                .saved_tokens
+                .saturating_add(find_json_u64(entry, b"\"saved_tokens\"").unwrap_or(0));
+        }
+        i = end + 1;
+    }
+    Some(stats)
+}
+
+fn query_rtk_fleet_stats(days: u64, cutoff_secs: u64) -> RtkFleetStats {
+    if cfg!(test) || env::var("ZING_NO_RTK_STATS").ok().as_deref() == Some("1") {
+        return RtkFleetStats::default();
+    }
+    let Ok(out) = std::process::Command::new("rtk")
+        .args(["gain", "--daily", "--format", "json"])
+        .output()
+    else {
+        return RtkFleetStats::default();
+    };
+    if !out.status.success() {
+        return RtkFleetStats::default();
+    }
+    let min_date = if days == 0 {
+        None
+    } else {
+        Some(format_utc_ymd(cutoff_secs))
+    };
+    parse_rtk_daily_json(&out.stdout, min_date.as_deref()).unwrap_or_default()
+}
+
 /// Zero-copy JSONL row scanner: extracts scalar fields and content byte lengths directly from `&[u8]`.
 fn process_jsonl_line(
     raw: &[u8],
@@ -818,9 +984,14 @@ fn process_jsonl_line(
     match step_type {
         b"USER_INPUT" => {
             sum.user_turns += 1;
+            state.awaiting_first_tool_ts = None;
+        }
+        b"CHECKPOINT" => {
+            state.awaiting_first_tool_ts = None;
         }
         b"PLANNER_RESPONSE" => {
             sum.planner_calls += 1;
+            state.awaiting_first_tool_ts = None;
             let inp = find_json_u64(line, b"\"input_tokens\"").unwrap_or(0);
             let cache = find_json_u64(line, b"\"cache_read_tokens\"").unwrap_or(0);
             let out = find_json_u64(line, b"\"output_tokens\"").unwrap_or(0);
@@ -835,6 +1006,15 @@ fn process_jsonl_line(
             let curr_ts = find_json_str_slice(line, b"\"created_at\"")
                 .or_else(|| find_json_str_slice(line, b"\"timestamp\""))
                 .and_then(parse_iso8601_secs);
+
+            if let (Some(ct), Some(pt)) = (curr_ts, state.prev_ts) {
+                let dt = ct.saturating_sub(pt);
+                if (0..=180).contains(&dt) {
+                    let dt_u = dt as u64;
+                    sum.cycle_latencies_s.push(dt_u);
+                    sum.active_secs = sum.active_secs.saturating_add(dt_u);
+                }
+            }
 
             let turn_ctx = inp.saturating_add(cache);
             if sum.planner_calls == 1 && turn_ctx > 0 {
@@ -885,10 +1065,28 @@ fn process_jsonl_line(
                 state.prev_ts = curr_ts;
             }
 
+            let pending_before = pending_tools.len();
             extract_tool_calls_fast(line, sum, pending_tools, seen_reads);
+            // Measure LLM latency strictly on tool-calling turns (avoids counting human idle on text replies).
+            if pending_tools.len() > pending_before {
+                state.awaiting_first_tool_ts = curr_ts;
+            }
         }
         b"GENERIC" => {
             sum.tool_steps += 1;
+            if let Some(start_ts) = state.awaiting_first_tool_ts.take() {
+                if let Some(gen_ts) = find_json_str_slice(line, b"\"created_at\"")
+                    .or_else(|| find_json_str_slice(line, b"\"timestamp\""))
+                    .and_then(parse_iso8601_secs)
+                {
+                    if gen_ts >= start_ts {
+                        let dt = (gen_ts - start_ts) as u64;
+                        if dt <= 180 {
+                            sum.llm_latencies_s.push(dt);
+                        }
+                    }
+                }
+            }
             let paired = pending_tools.pop_front();
             let content_slice = find_json_str_slice(line, b"\"content\"").unwrap_or(b"");
             let byte_len = content_slice.len().max(line.len());
@@ -1338,5 +1536,54 @@ mod tests {
         ];
         let s = analyze_transcript_lines(lines);
         assert_eq!(s.cache_busts, 0);
+    }
+
+    #[test]
+    fn tracks_llm_and_cycle_latencies_ignoring_parallel_tools_and_idle_gaps() {
+        let lines = vec![
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","model":"m1","created_at":"2026-12-27T10:00:00Z","input_tokens":20000,"cache_read_tokens":0,"tool_calls":[{"name":"read_file","args":{"Path":"a"}},{"name":"read_file","args":{"Path":"b"}}]}"#.to_string(),
+            r#"{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2026-12-27T10:00:04Z","content":"ok"}"#.to_string(),
+            r#"{"step_index":3,"type":"GENERIC","status":"DONE","created_at":"2026-12-27T10:00:09Z","content":"ok"}"#.to_string(),
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","model":"m1","created_at":"2026-12-27T10:00:12Z","input_tokens":2000,"cache_read_tokens":20000}"#.to_string(),
+            r#"{"step_index":5,"type":"USER_INPUT","created_at":"2026-12-27T10:10:00Z","content":"next"}"#.to_string(),
+            r#"{"step_index":6,"type":"PLANNER_RESPONSE","model":"m1","created_at":"2026-12-27T10:10:05Z","input_tokens":2000,"cache_read_tokens":20000,"tool_calls":[{"name":"run_command","args":{"CommandLine":"ls"}}]}"#.to_string(),
+            r#"{"step_index":7,"type":"GENERIC","status":"DONE","created_at":"2026-12-27T10:10:11Z","content":"ok"}"#.to_string(),
+        ];
+        let s = analyze_transcript_lines(lines);
+        assert_eq!(s.llm_latencies_s, vec![4, 6]);
+        assert_eq!(s.cycle_latencies_s, vec![12]);
+        assert_eq!(s.active_secs, 12);
+    }
+
+    #[test]
+    fn epoch_secs_to_ymd_roundtrips_with_parse_iso8601() {
+        assert_eq!(epoch_secs_to_ymd(0), (1970, 1, 1));
+        assert_eq!(epoch_secs_to_ymd(1_798_365_600), (2026, 12, 27));
+        let leap = parse_iso8601_secs(b"2024-02-29T00:00:00Z").unwrap() as u64;
+        assert_eq!(epoch_secs_to_ymd(leap), (2024, 2, 29));
+        assert_eq!(format_utc_ymd(leap), "2024-02-29");
+    }
+
+    #[test]
+    fn parses_rtk_daily_json_and_filters_by_date_window() {
+        let sample = br#"{"summary":{"total_commands":73},"daily":[
+            {"date":"2026-12-18","commands":2,"input_tokens":533,"output_tokens":501,"saved_tokens":32},
+            {"date":"2026-12-21","commands":4,"input_tokens":1941,"output_tokens":91,"saved_tokens":1850},
+            {"date":"2026-12-27","commands":44,"input_tokens":21837,"output_tokens":6176,"saved_tokens":15661},
+            {"date":"2026-12-28","commands":23,"input_tokens":11493,"output_tokens":4099,"saved_tokens":7394}
+        ]}"#;
+        let recent = parse_rtk_daily_json(sample, Some("2026-12-27")).unwrap();
+        assert_eq!(
+            recent,
+            RtkFleetStats {
+                commands: 67,
+                input_tokens: 33_330,
+                output_tokens: 10_275,
+                saved_tokens: 23_055,
+            }
+        );
+        let all = parse_rtk_daily_json(sample, None).unwrap();
+        assert_eq!(all.commands, 73);
+        assert_eq!(all.saved_tokens, 24_937);
     }
 }
