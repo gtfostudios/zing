@@ -206,6 +206,13 @@ fn evaluate_context_gauge(stdin_bytes: &[u8]) -> Option<(String, Option<String>)
         let _ = fs::write(p, bucket.to_string());
     }
 
+    // Quiet-bucket-1 coordination: when a live statusLine or built-in `context` usageIndicator
+    // is active (or ZING_CTX_QUIET_WARN1=1), skip the soft 120k banner while ALWAYS keeping
+    // bucket 2 (200k / Orchestrator 150k dual-cache warning + model nudge).
+    if bucket == 1 && quiet_warn1_enabled() {
+        return None;
+    }
+
     let k = ctx_tokens / 1000;
     if bucket == 2 && is_orchestrator {
         Some((
@@ -233,6 +240,67 @@ fn evaluate_context_gauge(stdin_bytes: &[u8]) -> Option<(String, Option<String>)
             None,
         ))
     }
+}
+
+/// Returns true when soft bucket-1 (120k) context notices should defer to a live status line
+/// or built-in `usageIndicators: ["context"]` gauge.
+fn quiet_warn1_enabled() -> bool {
+    if let Ok(v) = env::var("ZING_CTX_QUIET_WARN1") {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if t == "0" || t.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    if cfg!(test) {
+        return false;
+    }
+    let Ok(home) = env::var("HOME") else {
+        return false;
+    };
+    let settings = Path::new(&home).join(".gemini/antigravity-cli/settings.json");
+    let Ok(raw) = fs::read_to_string(settings) else {
+        return false;
+    };
+    settings_has_live_context_ui(&raw)
+}
+
+fn settings_has_live_context_ui(raw: &str) -> bool {
+    let Ok(JsonVal::Obj(fields)) = parse_mini_json(raw.trim()) else {
+        return false;
+    };
+    for (k, v) in fields {
+        if k == "usageIndicators" {
+            if let JsonVal::Arr(items) = v {
+                if items
+                    .iter()
+                    .any(|i| matches!(i, JsonVal::Str(s) if s == "context"))
+                {
+                    return true;
+                }
+            }
+        } else if k == "statusLine" {
+            if let JsonVal::Obj(sl) = v {
+                let enabled = sl
+                    .iter()
+                    .find(|(sk, _)| sk == "enabled")
+                    .and_then(|(_, sv)| match sv {
+                        JsonVal::Bool(b) => Some(*b),
+                        _ => None,
+                    })
+                    .unwrap_or(true);
+                let has_cmd = sl.iter().any(|(sk, sv)| {
+                    sk == "command" && matches!(sv, JsonVal::Str(s) if !s.trim().is_empty())
+                });
+                if enabled && has_cmd {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Reverse-seek the trailing 16 KB of `transcriptPath` to read the newest context size and model mode.
@@ -1312,5 +1380,21 @@ mod tests {
         // After 20s (>15s window), previous entry expired so 20 KB passes cleanly
         assert_eq!(check_and_record_read_burst(&bf, 20_000, 1020, 36_864), None);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detects_live_context_ui_in_settings() {
+        assert!(settings_has_live_context_ui(
+            r#"{"usageIndicators": ["context", "quota"]}"#
+        ));
+        assert!(settings_has_live_context_ui(
+            r#"{"statusLine": {"type": "command", "command": "zing statusline"}}"#
+        ));
+        assert!(!settings_has_live_context_ui(
+            r#"{"statusLine": {"type": "command", "command": "zing statusline", "enabled": false}}"#
+        ));
+        assert!(!settings_has_live_context_ui(
+            r#"{"usageIndicators": ["quota"], "statusLine": null}"#
+        ));
     }
 }

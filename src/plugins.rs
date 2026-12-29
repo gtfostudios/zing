@@ -30,6 +30,15 @@ pub struct SkillOrigin {
     pub path: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerEntry {
+    pub name: String,
+    pub source: String,
+    pub command: Option<String>,
+    pub is_remote: bool,
+    pub uses_node: bool,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PluginInventory {
     pub plugins: Vec<DiscoveredPlugin>,
@@ -37,9 +46,14 @@ pub struct PluginInventory {
     pub duplicate_skills: BTreeMap<String, Vec<String>>,
     pub session_start_hooks: Vec<String>,
     pub mcp_servers: BTreeSet<String>,
+    pub mcp_entries: Vec<McpServerEntry>,
     /// Map of domain/stack tag (e.g. "cloudflare", "browser-qa", "rust") -> plugin IDs covering it.
     pub covered_domains: BTreeMap<String, Vec<String>>,
 }
+
+/// Conservative per-server token overhead estimate for lazy MCP tool summaries
+/// that share Antigravity's 20k customization budget (evicting skills first on overflow).
+pub const EST_TOKENS_PER_MCP_SERVER: usize = 350;
 
 impl PluginInventory {
     /// Return all skill names already mounted anywhere (workspace, plugin, global, built-in).
@@ -65,6 +79,42 @@ impl PluginInventory {
                 .find(|id| !id.eq_ignore_ascii_case("zing"))
                 .map(String::as_str)
         })
+    }
+
+    /// Estimate shared customization-budget tokens consumed by configured MCP servers.
+    pub fn estimated_mcp_budget_tokens(&self) -> usize {
+        self.mcp_servers.len() * EST_TOKENS_PER_MCP_SERVER
+    }
+
+    /// Return runtime/budget warnings for discovered MCP servers (including agy-node -> node fallback).
+    pub fn mcp_runtime_warnings(&self) -> Vec<String> {
+        self.mcp_runtime_warnings_with(has_node_or_agy_node_runtime())
+    }
+
+    fn mcp_runtime_warnings_with(&self, node_available: bool) -> Vec<String> {
+        let mut warns = Vec::new();
+        if !node_available {
+            let node_servers: Vec<&str> = self
+                .mcp_entries
+                .iter()
+                .filter(|e| e.uses_node)
+                .map(|e| e.name.as_str())
+                .collect();
+            if !node_servers.is_empty() {
+                warns.push(format!(
+                    "Node-based MCP server(s) [{}] require `agy-node` or `node` on PATH (neither found)",
+                    node_servers.join(", ")
+                ));
+            }
+        }
+        if self.mcp_servers.len() >= 6 {
+            warns.push(format!(
+                "{} MCP servers configured (~{} tok est. in shared 20k budget; Antigravity evicts skills before MCP tools on overflow)",
+                self.mcp_servers.len(),
+                self.estimated_mcp_budget_tokens()
+            ));
+        }
+        warns
     }
 }
 
@@ -228,9 +278,11 @@ fn register_plugin_dir(p: &Path, layer: &str, inv: &mut PluginInventory) {
     let mut mcp_servers = Vec::new();
     let mcp_path = p.join("mcp_config.json");
     if let Ok(raw) = fs::read_to_string(&mcp_path) {
-        for srv in extract_mcp_server_names(&raw) {
-            inv.mcp_servers.insert(srv.clone());
-            mcp_servers.push(srv);
+        let src = mcp_path.display().to_string();
+        for entry in extract_mcp_server_entries(&raw, &src) {
+            inv.mcp_servers.insert(entry.name.clone());
+            mcp_servers.push(entry.name.clone());
+            inv.mcp_entries.push(entry);
         }
     }
 
@@ -268,8 +320,10 @@ fn scan_hooks_file(path: &Path, label: &str, inv: &mut PluginInventory) {
 
 fn scan_mcp_file(path: &Path, inv: &mut PluginInventory) {
     if let Ok(raw) = fs::read_to_string(path) {
-        for srv in extract_mcp_server_names(&raw) {
-            inv.mcp_servers.insert(srv);
+        let src = path.display().to_string();
+        for entry in extract_mcp_server_entries(&raw, &src) {
+            inv.mcp_servers.insert(entry.name.clone());
+            inv.mcp_entries.push(entry);
         }
     }
 }
@@ -462,7 +516,7 @@ fn extract_json_string(raw: &str, key: &str) -> Option<String> {
     None
 }
 
-fn extract_mcp_server_names(raw: &str) -> Vec<String> {
+fn extract_mcp_server_entries(raw: &str, source: &str) -> Vec<McpServerEntry> {
     let Some(pos) = raw.find("\"mcpServers\"") else {
         return vec![];
     };
@@ -494,9 +548,22 @@ fn extract_mcp_server_names(raw: &str) -> Vec<String> {
                 }
                 if i < bytes.len() {
                     let key = &rest[start..i];
-                    let after = rest[i + 1..].trim_start();
-                    if after.starts_with(':') {
-                        out.push(key.to_string());
+                    let after = &rest[i + 1..];
+                    let trimmed = after.trim_start();
+                    if let Some(after_colon) = trimmed.strip_prefix(':') {
+                        let val_slice = after_colon.trim_start();
+                        let block = extract_balanced_object(val_slice).unwrap_or("");
+                        let command = extract_json_string(block, "command");
+                        let is_remote = extract_json_string(block, "url").is_some()
+                            || extract_json_string(block, "serverUrl").is_some();
+                        let uses_node = command.as_deref().is_some_and(command_uses_node);
+                        out.push(McpServerEntry {
+                            name: key.to_string(),
+                            source: source.to_string(),
+                            command,
+                            is_remote,
+                            uses_node,
+                        });
                     }
                 }
             }
@@ -505,6 +572,92 @@ fn extract_mcp_server_names(raw: &str) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+fn extract_balanced_object(s: &str) -> Option<&str> {
+    if !s.starts_with('{') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(&s[..=i]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn command_uses_node(cmd: &str) -> bool {
+    let first = cmd.split_whitespace().next().unwrap_or("");
+    let base = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "node" | "node.exe" | "npx" | "npx.cmd" | "agy-node" | "agy-node.exe"
+    ) || base.ends_with(".js")
+        || base.ends_with(".mjs")
+        || base.ends_with(".cjs")
+}
+
+/// Check whether `agy-node` (Antigravity bundled/managed runtime) or fallback `node` exists on PATH.
+pub fn has_node_or_agy_node_runtime() -> bool {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["agy-node.exe", "node.exe", "agy-node", "node"]
+    } else {
+        &["agy-node", "node"]
+    };
+    if let Ok(home) = env::var("HOME") {
+        let agy_bin = PathBuf::from(home).join(".gemini/antigravity-cli/bin");
+        for bin in candidates {
+            if agy_bin.join(bin).is_file() {
+                return true;
+            }
+        }
+    }
+    if let Some(path_os) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_os) {
+            for bin in candidates {
+                if dir.join(bin).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+fn extract_mcp_server_names(raw: &str) -> Vec<String> {
+    extract_mcp_server_entries(raw, "test")
+        .into_iter()
+        .map(|e| e.name)
+        .collect()
 }
 
 /// CLI entrypoint for `zing plugins [--json] [project_dir]`.
@@ -574,6 +727,16 @@ pub fn run(args: &[String]) -> ExitCode {
         for h in &inv.session_start_hooks {
             println!("    - {h}");
         }
+    }
+    if !inv.mcp_servers.is_empty() {
+        println!(
+            "  MCP Budget Note: {} server(s) (~{} tok est. in shared 20k budget; skills evict before MCP tools)",
+            inv.mcp_servers.len(),
+            inv.estimated_mcp_budget_tokens()
+        );
+    }
+    for warn in inv.mcp_runtime_warnings() {
+        println!("  [WARN] {warn}");
     }
     ExitCode::SUCCESS
 }
@@ -688,9 +851,26 @@ mod tests {
         );
         assert!(doms.contains("browser-qa"));
 
-        let mcp_json =
-            r#"{"mcpServers": {"papz": {"command": "papz"}, "github": {"command": "gh-mcp"}}}"#;
+        let mcp_json = r#"{"mcpServers": {"papz": {"command": "papz"}, "github": {"command": "npx", "args": ["-y", "gh-mcp"]}, "cloud": {"url": "https://mcp.example.com"}}}"#;
         let names = extract_mcp_server_names(mcp_json);
-        assert_eq!(names, vec!["papz", "github"]);
+        assert_eq!(names, vec!["papz", "github", "cloud"]);
+
+        let entries = extract_mcp_server_entries(mcp_json, "mcp_config.json");
+        assert_eq!(entries.len(), 3);
+        assert!(!entries[0].uses_node);
+        assert!(entries[1].uses_node);
+        assert!(entries[2].is_remote);
+
+        let mut inv = PluginInventory {
+            mcp_entries: entries,
+            ..Default::default()
+        };
+        for n in &names {
+            inv.mcp_servers.insert(n.clone());
+        }
+        let warns = inv.mcp_runtime_warnings_with(false);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("github"));
+        assert!(inv.mcp_runtime_warnings_with(true).is_empty());
     }
 }

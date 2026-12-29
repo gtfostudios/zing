@@ -6,6 +6,11 @@ All notable changes to `zing` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Antigravity CLI 1.6.5 status line & terminal title renderer (`zing statusline`)**: Zero-dependency sub-2ms renderer consuming live stdin JSON (including `model.quota_bucket`, `quota`, `context_window.current_usage`, `subagents`, `task_count`, `cost`, and fast git branch/dirty pulse), supporting full, `--stack`, `--title`, `--no-color`, and `--no-git` modes with Orchestrator `150k` dual-cache warning.
+- **MCP budget, `agy-node`/`node` fallback & hook executable audits (`zing plugins`, `zing skill-audit --doctor`)**: Reports configured MCP server count and shared 20k customization-budget pressure (flagging that skills evict before MCP tools), verifies `agy-node` / `node` PATH availability for Node-based stdio MCP servers, and warns when `hooks.json` command binaries are missing on disk or `PATH`.
+- **Quiet-bucket-1 hook coordination (`zing hook pre-invocation`)**: Automatically defers the soft 120k bucket-1 banner when `ZING_CTX_QUIET_WARN1=1` or when `settings.json` enables `usageIndicators: ["context"]` / an active `statusLine` command, while always preserving the 200k and Orchestrator 150k bucket-2 warnings and model nudge.
+
 ---
 
 ## [0.1.1] (2026-12-29)

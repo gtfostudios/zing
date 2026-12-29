@@ -26,6 +26,8 @@ mod offload;
 mod slice;
 #[cfg(feature = "core")]
 mod snap;
+#[cfg(all(feature = "core", feature = "audit"))]
+mod statusline;
 #[cfg(feature = "core")]
 mod verify;
 #[cfg(feature = "core")]
@@ -71,6 +73,7 @@ USAGE:
   zing kb <index|search|tags|peek|get|refs|stale|status|harvest> [--builtin] [--config <file>] [args...]
   zing libs <list|search|show|blueprint|sync|vendor|drift|check> [--config <file>] [args...]
   zing snap [--hook] [--full] [--max-bytes <N>] [dir]
+  zing statusline [--stack | --title] [--no-color] [--no-git]
   zing hook <session-start|pre-invocation|pre-tool-use>
   zing tools [--check]
   zing update [--check | --apply]
@@ -97,6 +100,7 @@ SUBCOMMANDS:
   kb            Token-lean Markdown knowledge-base index (pluggable backend_cmd, BM25, 0-tok harvest)
   libs          Library registry, mentor cards, stack blueprints, vendoring, drift & leak/hygiene checks
   snap          Print workspace/git snapshot (--hook emits 0-token micro-pulse when clean)
+  statusline    Sub-2ms Antigravity CLI statusLine/terminalTitle renderer (quota_bucket + ctx + git)
   hook          Sub-2ms Antigravity lifecycle hooks (session-start, pre-invocation, pre-tool-use)
   tools         List built-in companion CLIs and user tools.toml entries (--check checks releases)
   update        Check 24h cached GitHub release tag and show upgrade command (--apply standalone only)
@@ -253,6 +257,16 @@ fn main() -> ExitCode {
             #[cfg(not(feature = "core"))]
             {
                 feature_disabled("snap", "core")
+            }
+        }
+        "statusline" | "status-line" => {
+            #[cfg(all(feature = "core", feature = "audit"))]
+            {
+                statusline::run(&args[1..])
+            }
+            #[cfg(not(all(feature = "core", feature = "audit")))]
+            {
+                feature_disabled("statusline", "core")
             }
         }
         "hook" => {

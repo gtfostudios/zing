@@ -1358,16 +1358,24 @@ fn run_doctor(workspace: &Path, strict: bool) -> ExitCode {
         }
     }
 
-    // Helper script syntax check (.py / .sh) + official Antigravity hooks.json validation
+    // Helper script syntax check (.py / .sh) + official Antigravity hooks.json validation + binary checks
     errs.extend(check_helper_scripts_compile(&local_dir));
     let ws_hooks = root.join(".agents/hooks.json");
     if ws_hooks.is_file() {
         errs.extend(validate_agy_hooks_file(&ws_hooks, ".agents/hooks.json"));
+        warns.extend(check_hook_commands_executable(
+            &ws_hooks,
+            ".agents/hooks.json",
+        ));
     }
     if let Ok(home) = env::var("HOME") {
         let g_hooks = PathBuf::from(home).join(".gemini/config/hooks.json");
         if g_hooks.is_file() {
             errs.extend(validate_agy_hooks_file(
+                &g_hooks,
+                "~/.gemini/config/hooks.json",
+            ));
+            warns.extend(check_hook_commands_executable(
                 &g_hooks,
                 "~/.gemini/config/hooks.json",
             ));
@@ -1490,6 +1498,21 @@ fn run_doctor(workspace: &Path, strict: bool) -> ExitCode {
         }
     }
 
+    let inv = crate::plugins::discover_inventory(&root);
+    let mcp_count = inv.mcp_servers.len();
+    let mcp_est_tokens = inv.estimated_mcp_budget_tokens();
+    let combined_custom_tokens = router_tokens + mcp_est_tokens;
+    if mcp_count > 0 && combined_custom_tokens > 19_000 && router_tokens <= 19_000 {
+        errs.push(format!(
+            "Combined skill ({router_tokens}t) + {mcp_count} MCP servers (~{mcp_est_tokens}t est.) = ~{combined_custom_tokens}t / 20000t risks skill eviction (skills evict before MCP tools)"
+        ));
+    } else if mcp_count > 0 && combined_custom_tokens > 14_000 && router_tokens <= 14_000 {
+        warns.push(format!(
+            "Combined skill ({router_tokens}t) + {mcp_count} MCP servers (~{mcp_est_tokens}t est.) = ~{combined_custom_tokens}t / 20000t exceeds 70% threshold (skills evict before MCP tools)"
+        ));
+    }
+    warns.extend(inv.mcp_runtime_warnings());
+
     let local_cnt = active.iter().filter(|(.., loc, _)| *loc).count();
     let global_cnt = active.len() - local_cnt;
     println!("[zing skill-audit --doctor] Workspace: {}", root.display());
@@ -1499,6 +1522,12 @@ fn run_doctor(workspace: &Path, strict: bool) -> ExitCode {
         local_cnt,
         global_cnt
     );
+    if mcp_count > 0 {
+        println!(
+            "  MCP servers: {} (~{} tok est. in shared 20k budget; skills evict before MCP)",
+            mcp_count, mcp_est_tokens
+        );
+    }
     if ws_agent_cnt + global_agent_cnt > 0 {
         println!(
             "  Custom agents: {} ({} workspace, {} global)",
@@ -2254,6 +2283,128 @@ fn validate_agy_hooks_file(path: &Path, label: &str) -> Vec<String> {
     }
 }
 
+/// Verify that hook `"command"` executables resolve on disk or `PATH` so hooks do not fail open silently.
+fn check_hook_commands_executable(path: &Path, label: &str) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    check_hook_commands_in_json_str(&raw, label, command_binary_exists)
+}
+
+fn check_hook_commands_in_json_str<F>(raw: &str, label: &str, exists: F) -> Vec<String>
+where
+    F: Fn(&str) -> bool,
+{
+    let Ok(JsonVal::Obj(top_entries)) = parse_mini_json(raw) else {
+        return Vec::new();
+    };
+    let mut warns = Vec::new();
+    let mut check_handler = |h: &JsonVal, hook_name: &str| {
+        if let JsonVal::Obj(fields) = h {
+            for (k, v) in fields {
+                if k == "command" {
+                    if let JsonVal::Str(cmd) = v {
+                        if let Some(bin) = extract_command_executable(cmd) {
+                            if !exists(&bin) {
+                                warns.push(format!(
+                                    "{label}['{hook_name}']: hook executable '{bin}' not found on disk or PATH (hook will fail open silently)"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    for (hook_name, spec) in &top_entries {
+        let JsonVal::Obj(spec_fields) = spec else {
+            continue;
+        };
+        for (ev, val) in spec_fields {
+            if ev == "enabled" {
+                continue;
+            }
+            let JsonVal::Arr(items) = val else {
+                continue;
+            };
+            for item in items {
+                if let JsonVal::Obj(fields) = item {
+                    if let Some((_, JsonVal::Arr(inner))) =
+                        fields.iter().find(|(k, _)| k == "hooks")
+                    {
+                        for h in inner {
+                            check_handler(h, hook_name);
+                        }
+                    } else {
+                        check_handler(item, hook_name);
+                    }
+                }
+            }
+        }
+    }
+    warns
+}
+
+/// Extract the leading executable token from a hook shell command, skipping leading `env`/`KEY=VAL`.
+fn extract_command_executable(cmd: &str) -> Option<String> {
+    for raw_tok in cmd.split_whitespace() {
+        let tok = raw_tok.trim_matches(['"', '\'']);
+        if tok.is_empty() {
+            continue;
+        }
+        if tok == "env" {
+            continue;
+        }
+        if tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('.') {
+            continue;
+        }
+        // Ignore pure shell builtins / subshell wrappers
+        if matches!(tok, "if" | "true" | "false" | ":" | "test" | "[" | "(") {
+            return None;
+        }
+        return Some(tok.to_string());
+    }
+    None
+}
+
+fn command_binary_exists(bin: &str) -> bool {
+    let expanded = if let Some(rest) = bin.strip_prefix("~/") {
+        env::var("HOME")
+            .map(|h| format!("{h}/{rest}"))
+            .unwrap_or_else(|_| bin.to_string())
+    } else if bin.contains("$HOME") {
+        env::var("HOME")
+            .map(|h| bin.replace("$HOME", &h))
+            .unwrap_or_else(|_| bin.to_string())
+    } else {
+        bin.to_string()
+    };
+
+    if expanded.contains('/') || expanded.contains('\\') {
+        return Path::new(&expanded).is_file();
+    }
+    if let Some(path_os) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_os) {
+            if dir.join(&expanded).is_file() {
+                return true;
+            }
+            if cfg!(windows) && dir.join(format!("{expanded}.exe")).is_file() {
+                return true;
+            }
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let h = PathBuf::from(home);
+        for extra in [".local/bin", ".cargo/bin", ".gemini/antigravity-cli/bin"] {
+            if h.join(extra).join(&expanded).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 const VALID_AGY_AGENT_TOOLS: &[&str] = &[
     "ask_question",
     "call_mcp_tool",
@@ -2809,5 +2960,25 @@ mod tests {
         assert!(errs2
             .iter()
             .any(|e| e.contains("takes flat handler objects")));
+    }
+
+    #[test]
+    fn checks_hook_command_executables() {
+        assert_eq!(
+            extract_command_executable("FOO=1 env BAR=2 /usr/local/bin/zing hook session-start"),
+            Some("/usr/local/bin/zing".to_string())
+        );
+        assert_eq!(
+            extract_command_executable("if true; then echo ok; fi"),
+            None
+        );
+
+        let hooks = r#"{
+            "boot": {"SessionStart": [{"command": "zing hook session-start"}]},
+            "missing": {"PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "/nonexistent/missing-hook --flag"}]}]}
+        }"#;
+        let warns = check_hook_commands_in_json_str(hooks, "hooks.json", |bin| bin == "zing");
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("/nonexistent/missing-hook"));
     }
 }
