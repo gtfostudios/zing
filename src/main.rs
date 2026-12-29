@@ -69,7 +69,7 @@ USAGE:
   zing wait <--tcp host:port | --http http://url> [--expect 200|2xx] [--timeout <sec>]
   zing offload [--local] [--dry-run] [--raw] [--cmd <shell>] [--pull <rel>] [--target <name>] [dir]
   zing kb <index|search|tags|peek|get|refs|stale|status|harvest> [--builtin] [--config <file>] [args...]
-  zing libs <list|search|check> [--config <file>] [args...]
+  zing libs <list|search|show|blueprint|sync|vendor|drift|check> [--config <file>] [args...]
   zing snap [--hook] [--full] [--max-bytes <N>] [dir]
   zing hook <session-start|pre-invocation|pre-tool-use>
   zing tools [--check]
@@ -95,7 +95,7 @@ SUBCOMMANDS:
   wait          Exponential-backoff TCP/HTTP readiness poller (replaces sleep loops)
   offload       Config-driven remote build offloader with secret/cache excludes and local fallback
   kb            Token-lean Markdown knowledge-base index (pluggable backend_cmd, BM25, 0-tok harvest)
-  libs          Local public/private library registry, search, and anti-leak dependency check
+  libs          Library registry, mentor cards, stack blueprints, vendoring, drift & leak/hygiene checks
   snap          Print workspace/git snapshot (--hook emits 0-token micro-pulse when clean)
   hook          Sub-2ms Antigravity lifecycle hooks (session-start, pre-invocation, pre-tool-use)
   tools         List built-in companion CLIs and user tools.toml entries (--check checks releases)

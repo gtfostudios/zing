@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 pub struct OffloadConfig {
     /// SSH destination (e.g. `user@build-host`).
     pub host: Option<String>,
-    /// Remote ext4/Linux build root (e.g. `/home/builder/offload`).
+    /// Remote ext4/Linux build root (e.g. `/home/<user>/offload`).
     pub remote_root: Option<String>,
     /// Shell env prefix prepended to remote commands (non-interactive SSH skips `.bashrc`).
     pub env_prefix: Option<String>,

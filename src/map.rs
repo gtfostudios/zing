@@ -75,7 +75,10 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
                 if let Some(val) = args.get(i) {
                     grep_terms.push(val.to_string());
                 } else {
-                    return (ExitCode::from(2), "zing map: --grep requires a value\n".to_string());
+                    return (
+                        ExitCode::from(2),
+                        "zing map: --grep requires a value\n".to_string(),
+                    );
                 }
             }
             "--range" => show_range = true,
@@ -171,10 +174,7 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
                         let end_line = find_block_end(&content, lang, line_no).min(total_lines);
                         let s_line = line_no.saturating_sub(context_lines).max(1);
                         let e_line = (end_line + context_lines).min(total_lines).max(s_line);
-                        if !ranges
-                            .iter()
-                            .any(|&(rs, re)| s_line >= rs && e_line <= re)
-                        {
+                        if !ranges.iter().any(|&(rs, re)| s_line >= rs && e_line <= re) {
                             ranges.push((s_line, e_line));
                         }
                     }

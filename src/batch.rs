@@ -146,7 +146,9 @@ pub(crate) fn execute_batch(queries: &[String], max_bytes: usize) -> (ExitCode, 
         })
     };
 
-    let any_failed = results.iter().any(|(_, code, _)| *code != ExitCode::SUCCESS);
+    let any_failed = results
+        .iter()
+        .any(|(_, code, _)| *code != ExitCode::SUCCESS);
     let rendered = assemble_fair_budget(&results, max_bytes);
     let final_code = if any_failed {
         ExitCode::from(1)
@@ -377,16 +379,8 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let f1 = tmp.join("a.rs");
         let f2 = tmp.join("b.rs");
-        fs::write(
-            &f1,
-            "pub fn target_fn(v: i32) -> i32 {\n    v * 2\n}\n",
-        )
-        .unwrap();
-        fs::write(
-            &f2,
-            "pub fn caller() -> i32 {\n    target_fn(21)\n}\n",
-        )
-        .unwrap();
+        fs::write(&f1, "pub fn target_fn(v: i32) -> i32 {\n    v * 2\n}\n").unwrap();
+        fs::write(&f2, "pub fn caller() -> i32 {\n    target_fn(21)\n}\n").unwrap();
 
         let queries = vec![
             format!("map --grep target_fn --slice {}", f1.display()),

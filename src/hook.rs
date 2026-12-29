@@ -378,12 +378,9 @@ fn handle_pre_tool_use(stdin_bytes: &[u8]) -> String {
                 if burst_limit > 0 {
                     let burst_file = state_path(&fields, ".zing_read_burst");
                     let now_secs = unix_now_secs();
-                    if let Some(total_burst) = check_and_record_read_burst(
-                        &burst_file,
-                        meta.len(),
-                        now_secs,
-                        burst_limit,
-                    ) {
+                    if let Some(total_burst) =
+                        check_and_record_read_burst(&burst_file, meta.len(), now_secs, burst_limit)
+                    {
                         record_path_warned(&warn_file, target);
                         let kb = meta.len() / 1024;
                         let burst_kb = total_burst / 1024;

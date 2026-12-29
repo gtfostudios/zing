@@ -1,6 +1,6 @@
 [package]
 name = "zing"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Zero-dependency Rust CLI & Antigravity plugin-aware toolkit for AI agent token efficiency: symbol maps, cross-repo impact, signature diffs, parallel checks, and static audits"
 license = "MIT"

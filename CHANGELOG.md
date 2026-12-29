@@ -6,7 +6,12 @@ All notable changes to `zing` are documented in this file.
 
 ## [Unreleased]
 
+---
+
+## [0.1.1] (2026-12-29)
+
 ### Added
+- **Library mentor registry, starter blueprints, provenance vendoring & hygiene gate (`zing libs`)**: Added `show` (mentor cards with feature profiles, Cargo recipes, and doc refs), `blueprint <daemon|cli|php-ext|parser|mobile>`, `sync <projects_dir>` (hydrates live `Cargo.toml` versions and features from `.zing-lib.toml` manifests), `vendor <lib> --dest <dir> [--as <name>] [--modules a,b]` (stamps `.zing-vendor.toml`), `drift [dir]`, `search --json`, polyglot `bindings` matching, and `check --hygiene` (flags out-of-workspace `../` path deps, hardcoded private LAN CIDRs/IPs, and local user home/webroot paths).
 - **Single-turn discovery + extraction and declarative batching**: Added `--slice` (with `-C` context and `--max-bytes 4096` default) to `zing map` and `zing impact` (deduplicated enclosing symbol slices with automatic hit-window fallback on >60-line functions), plus in-process parallel `zing batch` (`map`, `slice`, `impact`, `diff-context`, `snap`) with fair-share surplus-redistribution byte budgeting (`--max-bytes 8192`) and zero shell/script VM.
 - **Rolling read-burst guard in `zing hook`**: Added a 15-second cumulative unbounded code-read burst guard (`ZING_READ_BURST_BYTES`, default `36 KB`) alongside the single-file `>24 KB` code and `>20 KB` step-log guards, using append-only records for parallel hook safety and allowing immediate retry.
 - **Hybrid Compute vs. Code Mode architecture doc**: Added [docs/HYBRID_VS_CODE_MODE.md](docs/HYBRID_VS_CODE_MODE.md) comparing GTFO Hybrid Compute against Cloudflare Code Mode, Anthropic Programmatic Tool Calling, Block Goose, and 2024 to 2026 academic MCP/CLI benchmarks with full references.
