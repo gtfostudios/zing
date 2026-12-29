@@ -77,7 +77,7 @@ To keep our engineering honest, we measured where Cloudflare's Code Mode and CE-
 
 ---
 
-## 5. What We Took From Code Mode (Shipped in `zing`, Next in `papz`)
+## 5. What We Took From Code Mode (Shipped in `zing` and `papz`)
 
 ### Shipped in `zing` (Zero-Dep Rust Local Accelerator)
 1. **Single-turn discovery + extraction (`zing map --slice` and `zing impact --slice`):** Collapses the 2-turn `map -> slice` and `impact -> read_file` loop into one bounded Rust call with a strict default output budget (`--max-bytes 4096`), deduplicated line-numbered enclosing symbol bodies, and automatic fallback windows when an enclosing function exceeds 60 lines.
@@ -85,14 +85,14 @@ To keep our engineering honest, we measured where Cloudflare's Code Mode and CE-
 3. **Cumulative read-burst budgeting in `zing hook`:** Alongside the single-file `>24 KB` code guard and `>20 KB` step-log guard, `zing hook pre-tool-use` now tracks unbounded code reads across a rolling 15-second window (`ZING_READ_BURST_BYTES`, default `36 KB`). Parallel mid-size `read_file` bursts trip once with a compact symbol map and suggestion to use bounded reads, `zing map --slice`, or `zing batch`, while retrying the same path always passes.
 4. **Zero embedded JS/Python VMs in `zing`:** `zing` stays 0-dependency offline Rust. Ad-hoc local orchestration belongs to the agent harness's native workflow runner or shell when a task is truly one-off.
 
-### Planned for `papz` (Native Rust Browser MCP + QA CLI)
-1. **Add a 2-tool Code Mode profile (`--mode code` / `--caps code-only`):** Allow disabling the 33-tool `core` schema array and exposing just **two meta-tools** (~500 tokens total, a **90% to 95% reduction** from 4.5k to 10.5k tokens):
-   - `browser_api_search` (zero-LLM-cost local search over `papz`'s `page.*` methods, signatures, and compact usage examples).
-   - `browser_run_code` (our existing QuickJS-ng sandbox).
-   Keep full `@playwright/mcp` 86-tool compatibility as the default so drop-in configs never break, while letting token-conscious agents opt into `--mode code`.
-2. **Expand `page.*` inside `src/script.rs` to cover full QA loops:** Right now `page.*` exposes 12 methods (`goto`, `snapshot`, `title`, `url`, `text`, `eval`, `click`, `fill`, `scroll`, `wait`, `screenshot`, `cookies`). Adding `snapshotDiff()`, `auditA11y()`, `auditLayout()`, `annotate()`, `waitFor()`, `pressKey()`, `selectOption()`, `resize()`, `tabs()`, `consoleMessages()`, `networkRequests()`, and `close()` lets an agent run an entire responsive + accessibility + console-error + screenshot QA sweep in **1 MCP round-trip** with zero raw DOM trees hitting the LLM context.
-3. **Compact script-return budgets and error sanitization (MAESTRO hardening):** Enforce a default cap on returned JSON/logs from `browser_run_code` (e.g., 8 KB with spillback path) and explicitly wrap untrusted page-originated exception strings with boundary markers to mitigate the exception-mediated prompt-injection vector flagged by `arXiv:2602.15945`.
-4. **Head-to-head `papz` Classic MCP vs. `papz --mode code` benchmark:** Measure total session tokens, turn count, and wall time on a multi-page SPA audit (login, form fill, responsive resize, a11y + layout checks, console check) and publish the receipts in `papz/BENCHMARKS.md`.
+### Shipped in `papz` (Native Rust Browser MCP + QA CLI)
+1. **Opt-in 2-tool Code Mode profile (`--mode code` / `--caps code-only` / `PAPZ_MODE=code`):** Disables the Classic 33-to-87-tool schema array and exposes just **two meta-tools** (`1,523` bytes / `~381` tokens total, a **96.5% reduction** from `42,907` bytes across all 87 tools):
+   - `browser_api_search` (zero-LLM-cost local search over all 24 `page.*` methods, signatures, categories, and `--read-only` awareness).
+   - `browser_run_code` (embedded QuickJS-ng sandbox with 32 MiB heap cap, 512 KiB stack cap, interrupt timeouts, and zero host FS/net).
+   Full `@playwright/mcp` Classic compatibility stays the default (`--mode classic`) so drop-in configs never break.
+2. **Expanded `page.*` inside `src/script.rs` to 24 async methods:** Added `snapshotDiff()`, `auditA11y()`, `auditLayout()`, `annotate()`, `waitFor()`, `pressKey()`, `selectOption()`, `resize()`, `tabs()`, `consoleMessages()`, `networkRequests()`, and `close()` alongside the original 12 methods, letting an agent execute a full login + form + multi-viewport layout + WCAG contrast + console/network QA sweep in **1 MCP round-trip**.
+3. **MAESTRO hardening (`src/security.rs`, `src/script.rs`, `src/tools/script.rs`):** Enforces a default 8 KB output cap (`maxBytes = 8192`) with safe `outputDir` JSON spillback and wraps page-originated or script-thrown exceptions inside `[UNTRUSTED_PAGE_EXCEPTION ...]` markers after stripping control characters and truncating length, mitigating the exception-mediated prompt-injection vector flagged by `arXiv:2602.15945`.
+4. **Head-to-head Classic MCP vs. `papz --mode code` benchmark (live Chromium, Raspberry Pi 5 `aarch64`):** On the identical 15-step QA sweep, `--mode code` cut Turn-1 `tools/list` schema from `42,907` B (87 tools) / `21,929` B (`--caps testing`, 40 tools) down to `1,523` B (2 tools), collapsed `15` MCP round-trips down to `1` (`2` with cold `browser_api_search`), shrank returned output from `4,777` B to `352` B (**92.6% smaller**), and lowered driver + browser wall time from `441.1 ms` to `235.4 ms` (**1.87x faster**, before counting the 14 eliminated LLM inference turns). Full tables live in `papz/BENCHMARKS.md`.
 
 ---
 
