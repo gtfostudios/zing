@@ -1,16 +1,16 @@
 # Command Reference
 
-All 23 `zing` subcommands, their key flags, and practical examples.
+All 24 `zing` subcommands, their key flags, and practical examples.
 
 ## Core Navigation and Token-Saving Commands
 
 ### `zing map`
-Prints a compact symbol outline (line numbers, structs, enums, classes, functions, methods) for files over 500 lines so agents read only the lines they need.
+Prints a compact symbol outline (line numbers, structs, enums, classes, functions, methods) for files over 500 lines so agents read only the lines they need. Pass `--slice` to extract matched symbol bodies directly in the same turn (default `--max-bytes 4096`).
 
 ```bash
 zing map src/skill_audit.rs
 zing map --grep "parse" src/skill_audit.rs
-zing map --max-bytes 4096 src/code_audit.rs
+zing map --grep "parse|audit" --slice --max-bytes 4096 src/skill_audit.rs
 ```
 
 ### `zing slice`
@@ -22,11 +22,23 @@ zing slice -C 2 src/hook.rs:maybe_rewrite_rtk src/verify.rs:build_commands
 ```
 
 ### `zing impact`
-Finds every definition, route, schema/migration, caller, test, and doc referencing a symbol in one call.
+Finds every definition, route, schema/migration, caller, test, and doc referencing a symbol in one call. Pass `-C <N>` for verbatim surrounding lines or `--slice` to pull deduplicated enclosing symbol bodies (falling back to tight hit windows on functions over 60 lines).
 
 ```bash
 zing impact discover_inventory .
+zing impact discover_inventory --slice .
 zing impact UserService . --also ../sibling-repo
+```
+
+### `zing batch`
+Runs multiple read-only `zing` queries (`map`, `slice`, `impact`, `diff-context`, `snap`) concurrently in-process from positional arguments, `--file`, or newline-delimited stdin, folding all output under a single fair-share `--max-bytes` ceiling (default `8192`). Small items keep 100% of their output while oversized items split the remaining budget at line boundaries. Rejects write/shell commands with zero script VM.
+
+```bash
+zing batch "map --grep parse --slice src/hook.rs" "impact discover_inventory --slice ."
+zing batch --max-bytes 6144 <<'EOF'
+map --grep "run_captured" --slice src/map.rs
+diff-context --staged
+EOF
 ```
 
 ### `zing check`
@@ -104,7 +116,7 @@ zing trace-digest --fleet --days 1 --top 15
 ```
 
 ### `zing hook`, `zing tools`, and `zing update`
-- `zing hook <session-start|pre-invocation|pre-tool-use>`: sub-2ms lifecycle hooks (dirty micro-pulse, mid-turn context gauge with once-per-crossing `bucket 2` model nudge, quote-aware `rtk` rewrite skipping `rg` `-A`/`-B`/`-C` context calls, single-shot unbounded read guard).
+- `zing hook <session-start|pre-invocation|pre-tool-use>`: sub-2ms lifecycle hooks (dirty micro-pulse, mid-turn context gauge with once-per-crossing `bucket 2` model nudge, quote-aware `rtk` rewrite skipping `rg` `-A`/`-B`/`-C` context calls, single-shot `>24 KB` code / `>20 KB` step-log / `>36 KB` 15s burst unbounded read guard).
 - `zing tools [--check]`: lists built-in companion CLIs plus user `tools.toml` entries and optionally checks GitHub release tags.
 - `zing update [--check | --apply]`: checks cached release tags and applies SHA-256-verified standalone updates without overwriting package-manager installs.
 

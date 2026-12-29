@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const DEFAULT_MAX_BYTES: usize = 2400;
+const DEFAULT_SLICE_MAX_BYTES: usize = 4096;
 const MAX_SIG_CHARS: usize = 88;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,9 +46,25 @@ pub(crate) fn detect_lang(path: &Path) -> Lang {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    let (code, out) = run_captured(args);
+    if code == ExitCode::from(2) {
+        eprint!("{out}");
+    } else {
+        let stdout = io::stdout();
+        let mut w = BufWriter::new(stdout.lock());
+        let _ = w.write_all(out.as_bytes());
+        let _ = w.flush();
+    }
+    code
+}
+
+pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
     let mut grep_terms: Vec<String> = Vec::new();
     let mut show_range = false;
+    let mut slice_mode = false;
+    let mut context_lines: usize = 0;
     let mut max_bytes = DEFAULT_MAX_BYTES;
+    let mut explicit_max_bytes = false;
     let mut files: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -58,25 +75,45 @@ pub fn run(args: &[String]) -> ExitCode {
                 if let Some(val) = args.get(i) {
                     grep_terms.push(val.to_string());
                 } else {
-                    eprintln!("zing map: --grep requires a value");
-                    return ExitCode::from(2);
+                    return (ExitCode::from(2), "zing map: --grep requires a value\n".to_string());
                 }
             }
             "--range" => show_range = true,
+            "--slice" => slice_mode = true,
+            "--context" | "-C" => {
+                i += 1;
+                if let Some(val) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                    context_lines = val.min(20);
+                } else {
+                    return (
+                        ExitCode::from(2),
+                        "zing map: --context requires an integer\n".to_string(),
+                    );
+                }
+            }
             "--max-bytes" => {
                 i += 1;
                 if let Some(val) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     max_bytes = val.max(256);
+                    explicit_max_bytes = true;
                 } else {
-                    eprintln!("zing map: --max-bytes requires an integer");
-                    return ExitCode::from(2);
+                    return (
+                        ExitCode::from(2),
+                        "zing map: --max-bytes requires an integer\n".to_string(),
+                    );
                 }
             }
             "-h" | "--help" => {
-                eprintln!(
-                    "Usage: zing map [--grep <a|b>...] [--range] [--max-bytes <N>] <file...>"
+                return (
+                    ExitCode::SUCCESS,
+                    "Usage: zing map [--grep <a|b>...] [--range] [--slice] [-C|--context <N>] [--max-bytes <N>] <file...>\n".to_string(),
                 );
-                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                return (
+                    ExitCode::from(2),
+                    format!("zing map: unknown option '{other}'\n"),
+                );
             }
             other => files.push(other.to_string()),
         }
@@ -84,8 +121,14 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 
     if files.is_empty() {
-        eprintln!("zing map: specify at least one file");
-        return ExitCode::from(2);
+        return (
+            ExitCode::from(2),
+            "zing map: specify at least one file\n".to_string(),
+        );
+    }
+
+    if slice_mode && !explicit_max_bytes {
+        max_bytes = DEFAULT_SLICE_MAX_BYTES;
     }
 
     let raw_grep = if grep_terms.is_empty() {
@@ -107,37 +150,80 @@ pub fn run(args: &[String]) -> ExitCode {
         match fs::read_to_string(path) {
             Ok(content) => {
                 let lang = detect_lang(path);
-                let total_lines = content.lines().count();
-                let header = format!("{file} ({total_lines} lines)\n");
-                append_capped(&mut out, &header, max_bytes, &mut truncated);
-                if truncated {
-                    break;
-                }
+                let lines: Vec<&str> = content.lines().collect();
+                let total_lines = lines.len();
                 let symbols = extract_symbols(&content, lang, raw_grep.as_deref());
-                if symbols.is_empty() {
-                    let miss_msg = if let Some(pat) = raw_grep.as_deref() {
-                        format!(
-                            "  (no symbols matched '{pat}'; try 'rg -n' for body/constant matches or omit --grep)\n"
-                        )
-                    } else {
-                        "  (no symbols matched)\n".to_string()
-                    };
-                    append_capped(&mut out, &miss_msg, max_bytes, &mut truncated);
+                if slice_mode {
+                    if symbols.is_empty() {
+                        let miss_msg = if let Some(pat) = raw_grep.as_deref() {
+                            format!(
+                                "{file} ({total_lines} lines)\n  (no symbols matched '{pat}'; try 'rg -n' for body/constant matches or omit --grep)\n"
+                            )
+                        } else {
+                            format!("{file} ({total_lines} lines)\n  (no symbols matched)\n")
+                        };
+                        append_capped(&mut out, &miss_msg, max_bytes, &mut truncated);
+                        continue;
+                    }
+                    // Deduplicate identical or nested symbol intervals so outer + inner matches do not repeat code.
+                    let mut ranges: Vec<(usize, usize)> = Vec::new();
+                    for (line_no, _indent, _sig) in symbols {
+                        let end_line = find_block_end(&content, lang, line_no).min(total_lines);
+                        let s_line = line_no.saturating_sub(context_lines).max(1);
+                        let e_line = (end_line + context_lines).min(total_lines).max(s_line);
+                        if !ranges
+                            .iter()
+                            .any(|&(rs, re)| s_line >= rs && e_line <= re)
+                        {
+                            ranges.push((s_line, e_line));
+                        }
+                    }
+                    for (s_line, e_line) in ranges {
+                        let hdr = format!("=== {file}:L{s_line}-L{e_line} ===\n");
+                        if !append_capped(&mut out, &hdr, max_bytes, &mut truncated) {
+                            break;
+                        }
+                        for ln in s_line..=e_line {
+                            let row = format!("{ln:>5}: {}\n", lines[ln - 1]);
+                            if !append_capped(&mut out, &row, max_bytes, &mut truncated) {
+                                break;
+                            }
+                        }
+                        if truncated {
+                            break;
+                        }
+                    }
                 } else {
-                    for (line_no, indent, sig) in symbols {
-                        let pad = if indent > 0 { "  " } else { "" };
-                        let entry = if show_range {
-                            let end_line = find_block_end(&content, lang, line_no);
-                            if end_line > line_no {
-                                format!("L{line_no}-L{end_line}: {pad}{sig}\n")
+                    let header = format!("{file} ({total_lines} lines)\n");
+                    append_capped(&mut out, &header, max_bytes, &mut truncated);
+                    if truncated {
+                        break;
+                    }
+                    if symbols.is_empty() {
+                        let miss_msg = if let Some(pat) = raw_grep.as_deref() {
+                            format!(
+                                "  (no symbols matched '{pat}'; try 'rg -n' for body/constant matches or omit --grep)\n"
+                            )
+                        } else {
+                            "  (no symbols matched)\n".to_string()
+                        };
+                        append_capped(&mut out, &miss_msg, max_bytes, &mut truncated);
+                    } else {
+                        for (line_no, indent, sig) in symbols {
+                            let pad = if indent > 0 { "  " } else { "" };
+                            let entry = if show_range {
+                                let end_line = find_block_end(&content, lang, line_no);
+                                if end_line > line_no {
+                                    format!("L{line_no}-L{end_line}: {pad}{sig}\n")
+                                } else {
+                                    format!("L{line_no}: {pad}{sig}\n")
+                                }
                             } else {
                                 format!("L{line_no}: {pad}{sig}\n")
+                            };
+                            if !append_capped(&mut out, &entry, max_bytes, &mut truncated) {
+                                break;
                             }
-                        } else {
-                            format!("L{line_no}: {pad}{sig}\n")
-                        };
-                        if !append_capped(&mut out, &entry, max_bytes, &mut truncated) {
-                            break;
                         }
                     }
                 }
@@ -151,18 +237,21 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 
     if truncated {
-        out.push_str("... [truncated; pass --grep <term> or --max-bytes <N>]\n");
+        if slice_mode {
+            out.push_str(&format!(
+                "... [capped at {max_bytes}B; pass --grep <term> or --max-bytes <N>]\n"
+            ));
+        } else {
+            out.push_str("... [truncated; pass --grep <term> or --max-bytes <N>]\n");
+        }
     }
 
-    let stdout = io::stdout();
-    let mut w = BufWriter::new(stdout.lock());
-    let _ = w.write_all(out.as_bytes());
-    let _ = w.flush();
-    if any_err {
+    let code = if any_err {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
-    }
+    };
+    (code, out)
 }
 
 /// Find the 1-indexed closing line for a symbol starting at `start_line` using
@@ -849,5 +938,44 @@ impl Config {
         assert!(cppsyms
             .iter()
             .any(|s| s.2.contains("Build(const char *path)")));
+    }
+
+    #[test]
+    fn map_slice_extracts_matched_bodies_in_one_call() {
+        let tmp = std::env::temp_dir().join("zing-map-slice-test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("demo.rs");
+        fs::write(
+            &file,
+            "pub fn alpha() -> u32 {\n    let x = 1;\n    x + 1\n}\n\npub fn beta() -> u32 {\n    42\n}\n\npub fn gamma() -> u32 {\n    99\n}\n",
+        )
+        .unwrap();
+
+        let args = vec![
+            "--grep".to_string(),
+            "alpha|gamma".to_string(),
+            "--slice".to_string(),
+            file.display().to_string(),
+        ];
+        let (code, out) = run_captured(&args);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(out.contains("demo.rs:L1-L4 ==="));
+        assert!(out.contains("    2:     let x = 1;"));
+        assert!(out.contains("demo.rs:L10-L12 ==="));
+        assert!(out.contains("   11:     99"));
+        assert!(!out.contains("42"));
+
+        // Tight byte budget caps output cleanly
+        let capped_args = vec![
+            "--slice".to_string(),
+            "--max-bytes".to_string(),
+            "256".to_string(),
+            file.display().to_string(),
+        ];
+        let (cap_code, cap_out) = run_captured(&capped_args);
+        assert_eq!(cap_code, ExitCode::SUCCESS);
+        assert!(cap_out.contains("capped at 256B"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

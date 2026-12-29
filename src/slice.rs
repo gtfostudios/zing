@@ -13,6 +13,19 @@ use std::process::ExitCode;
 const DEFAULT_MAX_BYTES: usize = 2500;
 
 pub fn run(args: &[String]) -> ExitCode {
+    let (code, out) = run_captured(args);
+    if code == ExitCode::from(2) {
+        eprint!("{out}");
+    } else {
+        let stdout = io::stdout();
+        let mut w = BufWriter::new(stdout.lock());
+        let _ = w.write_all(out.as_bytes());
+        let _ = w.flush();
+    }
+    code
+}
+
+pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
     let mut max_bytes = DEFAULT_MAX_BYTES;
     let mut context_lines: usize = 0;
     let mut positional: Vec<String> = Vec::new();
@@ -25,8 +38,10 @@ pub fn run(args: &[String]) -> ExitCode {
                 if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     max_bytes = n.max(256);
                 } else {
-                    eprintln!("zing slice: --max-bytes requires an integer");
-                    return ExitCode::from(2);
+                    return (
+                        ExitCode::from(2),
+                        "zing slice: --max-bytes requires an integer\n".to_string(),
+                    );
                 }
             }
             "--context" | "-C" => {
@@ -34,19 +49,23 @@ pub fn run(args: &[String]) -> ExitCode {
                 if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     context_lines = n.min(20);
                 } else {
-                    eprintln!("zing slice: --context requires an integer");
-                    return ExitCode::from(2);
+                    return (
+                        ExitCode::from(2),
+                        "zing slice: --context requires an integer\n".to_string(),
+                    );
                 }
             }
             "-h" | "--help" => {
-                eprintln!(
-                    "Usage: zing slice [--max-bytes <N>] [--context <N>] <file> <symbol...> | <file1>:<sym1> [<file2>:<sym2>...]"
+                return (
+                    ExitCode::SUCCESS,
+                    "Usage: zing slice [--max-bytes <N>] [--context <N>] <file> <symbol...> | <file1>:<sym1> [<file2>:<sym2>...]\n".to_string(),
                 );
-                return ExitCode::SUCCESS;
             }
             other if other.starts_with('-') => {
-                eprintln!("zing slice: unknown option '{other}'");
-                return ExitCode::from(2);
+                return (
+                    ExitCode::from(2),
+                    format!("zing slice: unknown option '{other}'\n"),
+                );
             }
             other => positional.push(other.to_string()),
         }
@@ -54,8 +73,10 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 
     if positional.is_empty() {
-        eprintln!("zing slice: specify <file> <symbol...> or <file1>:<sym1> [...]");
-        return ExitCode::from(2);
+        return (
+            ExitCode::from(2),
+            "zing slice: specify <file> <symbol...> or <file1>:<sym1> [...]\n".to_string(),
+        );
     }
 
     let targets: Vec<(String, String)> = if let Some(batch) = parse_batch_targets(&positional) {
@@ -67,33 +88,29 @@ pub fn run(args: &[String]) -> ExitCode {
             .map(|sym| (file.clone(), sym.clone()))
             .collect()
     } else {
-        eprintln!("zing slice: specify <file> and at least one <symbol>");
-        return ExitCode::from(2);
+        return (
+            ExitCode::from(2),
+            "zing slice: specify <file> and at least one <symbol>\n".to_string(),
+        );
     };
 
     let (rendered, any_matched, truncated, hint_out) =
         slice_targets(&targets, max_bytes, context_lines);
 
-    let stdout = io::stdout();
-    let mut w = BufWriter::new(stdout.lock());
     if !any_matched {
-        let _ = w.write_all(hint_out.as_bytes());
-        let _ = w.flush();
-        return ExitCode::from(1);
+        return (ExitCode::from(1), hint_out);
     }
 
-    let _ = w.write_all(rendered.as_bytes());
+    let mut out = rendered;
     if !hint_out.is_empty() {
-        let _ = w.write_all(hint_out.as_bytes());
+        out.push_str(&hint_out);
     }
     if truncated {
-        let _ = writeln!(
-            w,
-            "... [capped at {max_bytes}B; pass --max-bytes <N> or read_file(StartLine,EndLine)]"
-        );
+        out.push_str(&format!(
+            "... [capped at {max_bytes}B; pass --max-bytes <N> or read_file(StartLine,EndLine)]\n"
+        ));
     }
-    let _ = w.flush();
-    ExitCode::SUCCESS
+    (ExitCode::SUCCESS, out)
 }
 
 /// Detect multi-file batch mode when every positional arg is `<existing_file>:<symbol>`.

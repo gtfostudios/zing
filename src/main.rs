@@ -5,6 +5,8 @@ mod plugins;
 mod tools;
 
 #[cfg(feature = "core")]
+mod batch;
+#[cfg(feature = "core")]
 mod check;
 #[cfg(feature = "core")]
 mod diff_context;
@@ -57,9 +59,10 @@ fn print_usage() {
 zing {} — zero-dependency Rust CLI for AI agent token efficiency & static audits
 
 USAGE:
-  zing map [--grep <substr>] [--range] [--max-bytes <N>] <file...>
+  zing map [--grep <substr>] [--range] [--slice] [-C <N>] [--max-bytes <N>] <file...>
   zing slice [--max-bytes <N>] [--context <N>] <file> <symbol...>
-  zing impact [--also <dir>...] [--max-hits <N>] <symbol|route|table> [project_dir]
+  zing impact [--also <dir>...] [-C <N>] [--slice] [--max-hits <N>] [--max-bytes <N>] <symbol|route|table> [project_dir]
+  zing batch [--max-bytes <N>] [--file <path>] [query1] [query2 ...]
   zing diff-context [--staged] [--rev <rev>] [--unified <N>] [--max-lines <N>] [project_dir] [-- <paths...>]
   zing check [--max-bytes <N>] [--max-lines <N>] [--raw] <cmd1> [cmd2 ...]
   zing verify [--diff | --all] [--raw] [--max-bytes <N>] [dir]
@@ -82,9 +85,10 @@ USAGE:
   zing flutter-audit [--diff] [--info] [--strict] [--all] [--top N] [--json] [--rules <file>] [dir_or_file...]
 
 SUBCOMMANDS:
-  map           Print compact symbol map (line numbers + signatures) for large files
+  map           Print compact symbol map (or --slice bodies) with line numbers for large files
   slice         Extract exact line-numbered symbol body (brace/indent balanced)
-  impact        Map cross-repo blast radius (Definitions, Schemas, Callers, Tests, Specs) in 1 call
+  impact        Map cross-repo blast radius (Definitions, Schemas, Callers, Tests, Specs; --slice)
+  batch         Run read-only map/slice/impact/diff-context/snap queries in parallel under 1 byte cap
   diff-context  Format git diff hunks with exact L<start>-L<end> ranges and enclosing signatures
   check         Run shell commands in parallel; fold ANSI/progress noise into deduplicated errors
   verify        Auto-detect changed files and run mapped checks in parallel (1-shot scorecard)
@@ -159,6 +163,16 @@ fn main() -> ExitCode {
             #[cfg(not(feature = "core"))]
             {
                 feature_disabled("impact", "core")
+            }
+        }
+        "batch" => {
+            #[cfg(feature = "core")]
+            {
+                batch::run(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("batch", "core")
             }
         }
         "diff-context" | "diffcontext" => {

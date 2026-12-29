@@ -83,9 +83,21 @@ Add `zing hook` to `~/.gemini/config/hooks.json` (zero extra plugins or MCP tool
 - **`session-start`**: Emits `{}` (0 tokens) when clean or non-git; emits a ~25-token single-line dirty summary only when uncommitted work exists.
 - **`pre-invocation`**: Byte-scans `"invocationNum":0` in `<1ms` (mid-turn tool loops skip immediately with `{}`). When context crosses 120k or 200k tokens, emits `metadata.user_markdown` with an empty `systemMessage` (`""`) — reminding the human to `/compact` while sending **0 bytes to the model**.
 - **`pre-tool-use`**:
-  - `run_command`: Verbose-only allowlist (`cargo test/check/clippy/build`, unbounded `git diff/log`, unbounded `rg`, `gradlew`, `docker logs`, `bun test`, `pytest`, `phpstan`, `phpunit`, `ruff check`, `gh pr/run/issue`) rewrites cleanly to `rtk <cmd>`. Rejects pipes, redirects, compound chains, SSH, `sudo`, and tiny commands.
-  - `read_file`: Allows bounded slice reads, configs, markdown, and files `≤35 KB` untouched. Only trips once on an unbounded read of a `>35 KB` code file — embedding a compact `zing map` in the message and allowing the exact same path on retry so it never traps an agent.
+  - `run_command`: Verbose-only allowlist (`cargo test/check/clippy/build`, unbounded `git diff/log`, unbounded `rg` without `-A`/`-B`/`-C` context flags, large-dir `ls -l`, `gradlew`, `docker logs`, `bun test`, `pytest`, `phpstan`, `phpunit`, `ruff check`, `gh pr/run/issue`) rewrites cleanly to `rtk <cmd>` (including safe `&&` chains up to 6 segments). Rejects pipes, redirects, `||`, `;`, SSH, `sudo`, and tiny commands.
+  - `read_file`: Allows bounded slice reads, configs, markdown, and files `<=24 KB` untouched. Trips once on an unbounded read of a `>24 KB` code file (`>20 KB` for step output logs) or a parallel read burst exceeding `36 KB` within 15 seconds (`ZING_READ_BURST_BYTES`), embedding a compact `zing map` and allowing the exact same path on retry so it never traps an agent.
 - **Instant kill-switches**: `ZING_HOOK_RAW=1` (disables rewrites/read-guard) or `ZING_HOOK_DISABLE=1` (bypasses all `zing hook` events cleanly for A/B benchmarking).
+
+---
+
+## Independent Empirical Backing (2024 to 2026)
+
+Controlled studies published across 2024 to 2026 independently validate the core principles above:
+
+- **Scaffolding beats protocol:** Forment et al. ([arXiv:2608.08654](https://arxiv.org/abs/2608.08654)) observed up to a **139x** cost swing across seven agent scaffoldings on the same coding task, with CLI-only setups **5.0x to 28x cheaper** than heavy-MCP setups on routine repo work. Malik et al. ([arXiv:2610.30157](https://arxiv.org/abs/2610.30157)) similarly measured a **2x to 5x** operational advantage for CLI on local developer workflows.
+- **Context rot and KV-cache stability:** Chroma Research (*Context Rot*, 2025) showed reasoning reliability degrades as noisy context grows long before nominal window limits, and Manus Engineering (2025) highlighted KV-cache hit rate as the primary cost lever in multi-turn loops.
+- **MCP schema bloat vs. code-execution risks:** Hasan et al. ([arXiv:2602.14878](https://arxiv.org/abs/2602.14878)) found **97.1%** of 856 audited MCP tool descriptions had defects, while Felendler et al. ([arXiv:2602.15945](https://arxiv.org/abs/2602.15945)) showed code-execution MCP reduces context growth at the cost of **16 new MAESTRO security threat classes**. Anthropic's `tau2-bench` evaluation also confirmed our Article VII break-even rule: code wrappers add **~8% overhead** on simple 1 to 2 step calls.
+
+See the full comparative breakdown, citations, and trade-offs in [HYBRID_VS_CODE_MODE.md](HYBRID_VS_CODE_MODE.md).
 
 ---
 
@@ -97,4 +109,4 @@ Measurements across 50 real multi-turn engineering sessions surfaced three low-r
 2. **Surface lightweight context-health nudges natively.** Over half (`54.6%`) of uncached input tokens in real sessions came from mid-session KV-cache busts on 100k–500k contexts (mostly after `>5m` idle TTL). A built-in UI-only gauge nudging `/compact` before an idle break avoids massive prefills without spending model tokens.
 3. **Include `~/.local/bin` in non-interactive `run_command` `$PATH`.** Many modern native accelerators (`rtk`, `fd`, `uv`, `ruff`) install into `~/.local/bin`; omitting it silently forces agents back onto verbose legacy shell defaults.
 
-See [BENCHMARKS.md](../BENCHMARKS.md) for micro-benchmarks and reproducible 4-language (Python, Go, C++, C) headless A/B token & runtime comparisons.
+See [BENCHMARKS.md](../BENCHMARKS.md) for micro-benchmarks and reproducible 4-language (Python, Go, C++, C) headless A/B token & runtime comparisons, and [HYBRID_VS_CODE_MODE.md](HYBRID_VS_CODE_MODE.md) for a research-backed comparison against Cloudflare's Code Mode, Anthropic's Programmatic Tool Calling, and 2024 to 2026 MCP/CLI literature.

@@ -3,7 +3,7 @@
 //! Strictly follows camelCase protojson hook contracts and fails open (`{}` / `allow`) on errors:
 //! - `session-start`: micro-pulse via `snap::build_hook_micro_pulse` (`{}` when clean/non-git).
 //! - `pre-invocation`: 0-model-token `metadata.user_markdown` nudge at 120k/200k context tokens.
-//! - `pre-tool-use`: verbose-only pure-Rust `rtk` rewrite + single-shot >24 KB code / >20 KB step-log `read_file` guard.
+//! - `pre-tool-use`: verbose-only pure-Rust `rtk` rewrite + single-shot >24 KB code / >20 KB step-log + >36 KB burst `read_file` guard.
 
 use crate::map::{detect_lang, extract_symbols};
 use crate::skill_audit::{parse_mini_json, JsonVal};
@@ -13,6 +13,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_CTX_WARN_1: u64 = 120_000;
 const DEFAULT_CTX_WARN_2: u64 = 200_000;
@@ -20,6 +21,8 @@ const DEFAULT_ORCH_CTX_WARN: u64 = 150_000;
 const MID_TURN_GAUGE_STRIDE: u32 = 8;
 const CTX_RESET_BELOW: u64 = 80_000;
 const MAX_UNBOUNDED_READ_BYTES: u64 = 24 * 1024;
+const DEFAULT_UNBOUNDED_BURST_BYTES: u64 = 36 * 1024;
+const READ_BURST_WINDOW_SECS: u64 = 15;
 const MAX_UNBOUNDED_STEP_LOG_BYTES: u64 = 20 * 1024;
 const LARGE_DIR_LS_THRESHOLD: usize = 25;
 const MAX_CHAIN_SEGMENTS: usize = 6;
@@ -343,40 +346,60 @@ fn handle_pre_tool_use(stdin_bytes: &[u8]) -> String {
             let Ok(meta) = fs::metadata(path) else {
                 return "{\"decision\":\"allow\"}".to_string();
             };
-            if meta.len() <= threshold {
+            // Never block the same path twice in one conversation (retry always forces full read)
+            let warn_file = state_path(&fields, ".zing_read_warned");
+            if is_path_warned(&warn_file, target) {
                 return "{\"decision\":\"allow\"}".to_string();
             }
-            // Never block the same path twice in one conversation
-            let warn_file = state_path(&fields, ".zing_read_warned");
-            if let Some(ref wf) = warn_file {
-                if let Ok(prev) = fs::read_to_string(wf) {
-                    if prev.lines().any(|l| l == target) {
-                        return "{\"decision\":\"allow\"}".to_string();
+            if meta.len() > threshold {
+                record_path_warned(&warn_file, target);
+                let kb = meta.len() / 1024;
+                let reason = if is_step_log {
+                    format!(
+                        "Step output log is {kb} KB (>20 KB) with no StartLine/EndLine. Use `rg` or bounded tail read_file(StartLine,EndLine), or re-run to force full read."
+                    )
+                } else {
+                    let map_hint = build_compact_map_hint(path);
+                    format!(
+                        "File is {kb} KB (>24 KB) with no StartLine/EndLine. Use targeted read_file(StartLine,EndLine), `zing map --slice`, or `zing slice`, or re-run to force full read.\n{map_hint}"
+                    )
+                };
+                return format!(
+                    "{{\"decision\":\"deny\",\"reason\":\"{}\"}}",
+                    json_escape(&reason)
+                );
+            }
+            // Cumulative burst guard for parallel mid-size code reads slipping under 24 KB each
+            if !is_step_log {
+                let burst_limit = env::var("ZING_READ_BURST_BYTES")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(DEFAULT_UNBOUNDED_BURST_BYTES);
+                if burst_limit > 0 {
+                    let burst_file = state_path(&fields, ".zing_read_burst");
+                    let now_secs = unix_now_secs();
+                    if let Some(total_burst) = check_and_record_read_burst(
+                        &burst_file,
+                        meta.len(),
+                        now_secs,
+                        burst_limit,
+                    ) {
+                        record_path_warned(&warn_file, target);
+                        let kb = meta.len() / 1024;
+                        let burst_kb = total_burst / 1024;
+                        let limit_kb = burst_limit / 1024;
+                        let map_hint = build_compact_map_hint(path);
+                        let reason = format!(
+                            "Unbounded read burst reached {burst_kb} KB (>{limit_kb} KB in {READ_BURST_WINDOW_SECS}s; this file is {kb} KB). Use bounded read_file(StartLine,EndLine), `zing map --slice`, or `zing batch`, or re-run to force full read.\n{map_hint}"
+                        );
+                        return format!(
+                            "{{\"decision\":\"deny\",\"reason\":\"{}\"}}",
+                            json_escape(&reason)
+                        );
                     }
                 }
-                if let Some(parent) = wf.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(wf) {
-                    use std::io::Write;
-                    let _ = writeln!(f, "{target}");
-                }
             }
-            let kb = meta.len() / 1024;
-            let reason = if is_step_log {
-                format!(
-                    "Step output log is {kb} KB (>20 KB) with no StartLine/EndLine. Use `rg` or bounded tail read_file(StartLine,EndLine), or re-run to force full read."
-                )
-            } else {
-                let map_hint = build_compact_map_hint(path);
-                format!(
-                    "File is {kb} KB (>24 KB) with no StartLine/EndLine. Use targeted read_file(StartLine,EndLine) or `zing slice`, or re-run to force full read.\n{map_hint}"
-                )
-            };
-            format!(
-                "{{\"decision\":\"deny\",\"reason\":\"{}\"}}",
-                json_escape(&reason)
-            )
+            "{\"decision\":\"allow\"}".to_string()
         }
         _ => "{\"decision\":\"allow\"}".to_string(),
     }
@@ -755,6 +778,86 @@ fn build_compact_map_hint(path: &Path) -> String {
         out.push_str(&entry);
     }
     out
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_path_warned(warn_file: &Option<std::path::PathBuf>, target: &str) -> bool {
+    let Some(wf) = warn_file else {
+        return false;
+    };
+    fs::read_to_string(wf)
+        .map(|prev| prev.lines().any(|l| l == target))
+        .unwrap_or(false)
+}
+
+fn record_path_warned(warn_file: &Option<std::path::PathBuf>, target: &str) {
+    let Some(wf) = warn_file else {
+        return;
+    };
+    if let Some(parent) = wf.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(wf) {
+        use std::io::Write;
+        let _ = writeln!(f, "{target}");
+    }
+}
+
+/// Tracks unbounded code reads over a short rolling window using atomic append records.
+/// Returns `Some(cumulative_bytes)` when an additional read would exceed `burst_limit`.
+fn check_and_record_read_burst(
+    burst_file: &Option<std::path::PathBuf>,
+    file_bytes: u64,
+    now_secs: u64,
+    burst_limit: u64,
+) -> Option<u64> {
+    let Some(bf) = burst_file else {
+        return None;
+    };
+    let mut recent_sum: u64 = 0;
+    let mut fresh_lines: Vec<String> = Vec::new();
+    let mut total_lines = 0usize;
+
+    if let Ok(raw) = fs::read_to_string(bf) {
+        for line in raw.lines() {
+            total_lines += 1;
+            let mut parts = line.split_whitespace();
+            let Some(ts) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                continue;
+            };
+            let Some(sz) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                continue;
+            };
+            if now_secs.saturating_sub(ts) <= READ_BURST_WINDOW_SECS {
+                recent_sum = recent_sum.saturating_add(sz);
+                fresh_lines.push(format!("{ts} {sz}"));
+            }
+        }
+    }
+
+    let projected = recent_sum.saturating_add(file_bytes);
+    if recent_sum > 0 && projected > burst_limit {
+        return Some(projected);
+    }
+
+    if let Some(parent) = bf.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    // Prune stale entries once the log grows past 48 lines; otherwise use O_APPEND for parallel safety.
+    if total_lines > 48 {
+        fresh_lines.push(format!("{now_secs} {file_bytes}"));
+        let _ = fs::write(bf, format!("{}\n", fresh_lines.join("\n")));
+    } else if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(bf) {
+        use std::io::Write;
+        let _ = writeln!(f, "{now_secs} {file_bytes}");
+    }
+    None
 }
 
 fn state_path(fields: &[(String, JsonVal)], name: &str) -> Option<std::path::PathBuf> {
@@ -1142,5 +1245,75 @@ mod tests {
         assert_eq!(disabled_response("pre-invocation", Some("1")), Some("{}"));
         assert_eq!(disabled_response("pre-tool-use", None), None);
         assert_eq!(disabled_response("pre-tool-use", Some("0")), None);
+    }
+
+    #[test]
+    fn read_burst_guard_catches_parallel_midsize_code_reads_once() {
+        let tmp = env::temp_dir().join("zing-hook-read-burst-test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Create 4 code files of ~12 KB each (each under the 24 KB single-file limit, 48 KB total > 36 KB burst)
+        let mut files = Vec::new();
+        for idx in 0..4 {
+            let f = tmp.join(format!("mod_{idx}.rs"));
+            let mut src = String::new();
+            for j in 0..320 {
+                src.push_str(&format!("pub fn f_{idx}_{j}() -> usize {{ {j} }}\n"));
+            }
+            assert!(src.len() > 10 * 1024 && src.len() < 20 * 1024);
+            fs::write(&f, src).unwrap();
+            files.push(f);
+        }
+
+        let make_req = |p: &Path| {
+            format!(
+                "{{\"toolCall\":{{\"name\":\"read_file\",\"args\":{{\"Path\":\"{}\"}}}},\"artifactDirectoryPath\":\"{}\"}}",
+                p.display(),
+                tmp.display()
+            )
+        };
+
+        // First 3 files (~36 KB total) pass; 4th trips burst guard once with symbol map, then allows on retry
+        assert_eq!(
+            handle_pre_tool_use(make_req(&files[0]).as_bytes()),
+            "{\"decision\":\"allow\"}"
+        );
+        assert_eq!(
+            handle_pre_tool_use(make_req(&files[1]).as_bytes()),
+            "{\"decision\":\"allow\"}"
+        );
+        assert_eq!(
+            handle_pre_tool_use(make_req(&files[2]).as_bytes()),
+            "{\"decision\":\"allow\"}"
+        );
+        let fourth = handle_pre_tool_use(make_req(&files[3]).as_bytes());
+        assert!(fourth.contains("\"decision\":\"deny\""));
+        assert!(fourth.contains("Unbounded read burst"));
+        assert!(fourth.contains("Symbol map"));
+        assert_eq!(
+            handle_pre_tool_use(make_req(&files[3]).as_bytes()),
+            "{\"decision\":\"allow\"}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_burst_window_expires_stale_entries() {
+        let tmp = env::temp_dir().join("zing-hook-read-burst-expire-test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let bf = Some(tmp.join(".zing_read_burst"));
+
+        // Two 20 KB reads at t=1000: second trips >36 KB
+        assert_eq!(check_and_record_read_burst(&bf, 20_000, 1000, 36_864), None);
+        assert_eq!(
+            check_and_record_read_burst(&bf, 20_000, 1005, 36_864),
+            Some(40_000)
+        );
+        // After 20s (>15s window), previous entry expired so 20 KB passes cleanly
+        assert_eq!(check_and_record_read_burst(&bf, 20_000, 1020, 36_864), None);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

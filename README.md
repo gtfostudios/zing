@@ -6,7 +6,7 @@ A fast, zero-dependency Rust CLI and skill pack built to work alongside Antigrav
 
 **Current status:** Pre-1.0 (`v0.1.0`) | **License:** [MIT](LICENSE)
 
-[Hybrid Compute](docs/HYBRID_COMPUTE.md) | [Commands](COMMANDS.md) | [Benchmarks](BENCHMARKS.md) | [Install](INSTALL.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
+[Hybrid Compute](docs/HYBRID_COMPUTE.md) | [vs. Code Mode](docs/HYBRID_VS_CODE_MODE.md) | [Commands](COMMANDS.md) | [Benchmarks](BENCHMARKS.md) | [Install](INSTALL.md) | [Security](SECURITY.md) | [Roadmap](TODO.md) | [Changelog](CHANGELOG.md)
 
 ---
 
@@ -20,7 +20,7 @@ When an AI coding agent works on a real repository, it burns most of its time an
 - **Paying LLM tokens for deterministic checks:** Catching leaked secrets, bad SQL column types, anti-patterns, or bloated skill files should happen locally in milliseconds for $0.
 - **Silent plugin and skill clashes:** Stacking marketplace plugins with local skills can duplicate tools or run redundant startup hooks.
 
-Antigravity already handles live context compaction (`/compact`, `/context`, `/btw`), progressive skill loading, and single-plugin manifest validation. `zing` fills the local pre-prompt layer in pure Rust before tokens ever hit the model.
+Antigravity already handles live context compaction (`/compact`, `/context`, `/btw`), progressive skill loading, and single-plugin manifest validation. `zing` fills the local pre-prompt layer in pure Rust before tokens ever hit the model. Recent independent benchmarks back up this split: controlled studies report **5x to 28x** lower cost for CLI-first local scaffolding over heavy MCP tool catalogs ([arXiv:2608.08654](https://arxiv.org/abs/2608.08654), [arXiv:2610.30157](https://arxiv.org/abs/2610.30157)), while warning that ad-hoc code-execution wrappers add security surface ([arXiv:2602.15945](https://arxiv.org/abs/2602.15945)) and overhead on simple tasks. See [Hybrid Compute vs. Code Mode](docs/HYBRID_VS_CODE_MODE.md) for the full literature review and citations.
 
 ---
 
@@ -48,16 +48,17 @@ Full timing breakdowns and reproduction commands live in [BENCHMARKS.md](BENCHMA
 
 | Command | Purpose |
 | :--- | :--- |
-| `zing map <file>` | Prints a compact table of contents (line numbers, optional `--range`, signatures) across Rust, PHP, Go, C/C++, JS/TS, Python, Kotlin/Java, SQL, Shell, CSS, and Markdown (`--grep "a\|b"`, `--max-bytes`; hides C/C++ `#define` noise unless filtered). |
+| `zing map <file>` | Prints a compact table of contents (line numbers, optional `--range`, signatures) or extracts matched symbol bodies directly in 1 turn (`--slice`, `-C <N>`) across Rust, PHP, Go, C/C++, JS/TS, Python, Kotlin/Java, SQL, Shell, CSS, and Markdown (`--grep "a\|b"`, `--max-bytes`). |
 | `zing slice <file> <sym>` | Extracts the exact brace/indent-balanced line-numbered body of symbols (single-file or multi-file `<f1>:<s1> <f2>:<s2>`) in one bounded call (`--context`, `--max-bytes`). |
-| `zing impact <name>` | Shows definitions, routes, schemas, callers, tests, and docs in 1 call (`-C <N>` verbatim context ranges, `--also <repo>` for sibling repos; parallel fallback). |
+| `zing impact <name>` | Shows definitions, routes, schemas, callers, tests, and docs in 1 call (`-C <N>` verbatim context ranges, `--slice` enclosing symbol bodies, `--also <repo>` for sibling repos; parallel fallback). |
+| `zing batch [q1] [q2...]` | Runs multiple read-only queries (`map`, `slice`, `impact`, `diff-context`, `snap`) concurrently in-process from args, `--file`, or stdin under one fair-share byte budget (`--max-bytes 8192`) with zero shell eval or script VM. |
 | `zing check "c1" "c2"` | Runs tests and linters in parallel; prints a 1-line `PASS` when green and folds ANSI noise with UTF-8 50/50 head+tail truncation + full-log spillback when red. |
 | `zing verify --diff` | Detects changed files, runs mapped `.zing.toml` (or built-in) checks in parallel, and emits a folded pass/fail scorecard. |
 | `zing wait` | Exponential-backoff TCP/HTTP readiness poller (`--tcp host:port` / `--http http://url`), replacing brittle `sleep` loops. |
 | `zing offload` | Config-driven remote build offloader (`~/.config/zing/offload.toml` / `.zing.toml`) with mandatory secret/cache `rsync` excludes and automatic local fallback. |
 | `zing kb` | Token-lean Markdown knowledge-base index (pluggable `backend_cmd`, built-in identifier-aware BM25 fallback, freshness TTLs, and 0-LLM-token `harvest` transcript scanner). |
 | `zing libs` | Dual-tier local library registry (`libs.toml`), capability search, and anti-leak dependency checker (`--public` / `.zing.toml` `public = true`). |
-| `zing hook <event>` | Sub-2ms Antigravity lifecycle hooks (`session-start` micro-pulse, context gauge, verbose-only `rtk` rewrite, single-shot `>24 KB` code / `>20 KB` step-log unbounded read guard, detached 24h update check, passive missed-tool tracker). |
+| `zing hook <event>` | Sub-2ms Antigravity lifecycle hooks (`session-start` micro-pulse, context gauge, verbose-only `rtk` rewrite, single-shot `>24 KB` code / `>20 KB` step-log / `>36 KB` 15s burst read guard, detached 24h update check, passive missed-tool tracker). |
 | `zing tools [--check]` | Lists built-in companion CLIs (`rg`, `fd`, `ast-grep`, `jaq`, `rtk`, `dust`, `procs`, `tokei`, `papz`, `squiz`) plus user entries from `~/.config/zing/tools.toml` (pass `--check` to query GitHub release tags). |
 | `zing update [--check \| --apply]` | Checks `HEAD /releases/latest` (zero REST API limits), detects `apt`/`homebrew`/`standalone`, shows the right upgrade command, and applies SHA-256-verified standalone `.deb` updates without overwriting package-manager binaries. |
 | `zing diff-context` | Prints `git diff` hunks with exact line numbers and the enclosing function or class name. |

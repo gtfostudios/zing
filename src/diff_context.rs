@@ -14,6 +14,16 @@ const DEFAULT_UNIFIED: usize = 3;
 const DEFAULT_MAX_LINES: usize = 280;
 
 pub fn run(args: &[String]) -> ExitCode {
+    let (code, out) = run_captured(args);
+    if code == ExitCode::from(2) || code == ExitCode::from(1) {
+        eprint!("{out}");
+    } else {
+        print!("{out}");
+    }
+    code
+}
+
+pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
     let mut staged = false;
     let mut rev: Option<String> = None;
     let mut unified = DEFAULT_UNIFIED;
@@ -38,8 +48,10 @@ pub fn run(args: &[String]) -> ExitCode {
                 if let Some(r) = args.get(i) {
                     rev = Some(r.clone());
                 } else {
-                    eprintln!("zing diff-context: --rev requires a git revision");
-                    return ExitCode::from(2);
+                    return (
+                        ExitCode::from(2),
+                        "zing diff-context: --rev requires a git revision\n".to_string(),
+                    );
                 }
             }
             "--unified" | "-U" => {
@@ -47,8 +59,10 @@ pub fn run(args: &[String]) -> ExitCode {
                 if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     unified = n.min(20);
                 } else {
-                    eprintln!("zing diff-context: --unified requires an integer");
-                    return ExitCode::from(2);
+                    return (
+                        ExitCode::from(2),
+                        "zing diff-context: --unified requires an integer\n".to_string(),
+                    );
                 }
             }
             "--max-lines" => {
@@ -56,19 +70,23 @@ pub fn run(args: &[String]) -> ExitCode {
                 if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     max_lines = n.max(30);
                 } else {
-                    eprintln!("zing diff-context: --max-lines requires an integer");
-                    return ExitCode::from(2);
+                    return (
+                        ExitCode::from(2),
+                        "zing diff-context: --max-lines requires an integer\n".to_string(),
+                    );
                 }
             }
             "-h" | "--help" => {
-                eprintln!(
-                    "Usage: zing diff-context [--staged] [--rev <rev>] [--unified <N>] [--max-lines <N>] [project_dir] [-- <paths...>]"
+                return (
+                    ExitCode::SUCCESS,
+                    "Usage: zing diff-context [--staged] [--rev <rev>] [--unified <N>] [--max-lines <N>] [project_dir] [-- <paths...>]\n".to_string(),
                 );
-                return ExitCode::SUCCESS;
             }
             other if other.starts_with('-') => {
-                eprintln!("zing diff-context: unknown option '{other}'");
-                return ExitCode::from(2);
+                return (
+                    ExitCode::from(2),
+                    format!("zing diff-context: unknown option '{other}'\n"),
+                );
             }
             other => {
                 if !saw_project_dir && Path::new(other).is_dir() {
@@ -106,21 +124,27 @@ pub fn run(args: &[String]) -> ExitCode {
     {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("zing diff-context: failed launching git: {e}");
-            return ExitCode::from(1);
+            return (
+                ExitCode::from(1),
+                format!("zing diff-context: failed launching git: {e}\n"),
+            );
         }
     };
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        eprintln!("zing diff-context: git diff failed: {}", stderr.trim());
-        return ExitCode::from(1);
+        return (
+            ExitCode::from(1),
+            format!("zing diff-context: git diff failed: {}\n", stderr.trim()),
+        );
     }
 
     let raw_diff = String::from_utf8_lossy(&out.stdout);
     if raw_diff.trim().is_empty() {
-        println!("[zing diff-context] clean (0 diff hunks)");
-        return ExitCode::SUCCESS;
+        return (
+            ExitCode::SUCCESS,
+            "[zing diff-context] clean (0 diff hunks)\n".to_string(),
+        );
     }
 
     let mut symbol_cache: HashMap<String, Vec<(usize, String)>> = HashMap::new();
@@ -133,8 +157,7 @@ pub fn run(args: &[String]) -> ExitCode {
         syms
     });
 
-    print!("{formatted}");
-    ExitCode::SUCCESS
+    (ExitCode::SUCCESS, formatted)
 }
 
 fn load_file_symbols(project_dir: &Path, rel_path: &str, staged: bool) -> Vec<(usize, String)> {

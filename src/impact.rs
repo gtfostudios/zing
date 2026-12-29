@@ -3,6 +3,7 @@
 //! Collapses multi-turn `rg` exploration loops across a workspace and optional sibling repositories
 //! into a single categorized `file:L<line>` map (Definitions, Schemas, Callers, Tests, Specs).
 
+use crate::map::{detect_lang, extract_symbols, find_block_end, Lang};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
@@ -13,8 +14,11 @@ use std::thread;
 
 const DEFAULT_MAX_HITS: usize = 40;
 const DEFAULT_MAX_BYTES: usize = 3200;
+const DEFAULT_SLICE_MAX_BYTES: usize = 4096;
 const MAX_CALLER_HITS_PER_FILE: usize = 4;
 const MAX_CONTEXT_LINES: usize = 5;
+const MAX_SLICE_SYMBOL_LINES: usize = 60;
+const FALLBACK_SLICE_CONTEXT: usize = 4;
 const SKIP_DIRS: &[&str] = &[
     ".git",
     "target",
@@ -61,10 +65,25 @@ struct ImpactHit {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    let (code, out) = run_captured(args);
+    if code == ExitCode::from(2) {
+        eprint!("{out}");
+    } else {
+        let stdout = io::stdout();
+        let mut w = BufWriter::new(stdout.lock());
+        let _ = w.write_all(out.as_bytes());
+        let _ = w.flush();
+    }
+    code
+}
+
+pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
     let mut also_dirs: Vec<PathBuf> = Vec::new();
     let mut max_hits = DEFAULT_MAX_HITS;
     let mut max_bytes = DEFAULT_MAX_BYTES;
+    let mut explicit_max_bytes = false;
     let mut context_lines: usize = 0;
+    let mut slice_mode = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -75,8 +94,10 @@ pub fn run(args: &[String]) -> ExitCode {
                 if let Some(p) = args.get(i) {
                     also_dirs.push(PathBuf::from(p));
                 } else {
-                    eprintln!("zing impact: --also requires a directory path");
-                    return ExitCode::from(2);
+                    return (
+                        ExitCode::from(2),
+                        "zing impact: --also requires a directory path\n".to_string(),
+                    );
                 }
             }
             "--max-hits" => {
@@ -84,17 +105,22 @@ pub fn run(args: &[String]) -> ExitCode {
                 if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     max_hits = n.clamp(5, 500);
                 } else {
-                    eprintln!("zing impact: --max-hits requires an integer");
-                    return ExitCode::from(2);
+                    return (
+                        ExitCode::from(2),
+                        "zing impact: --max-hits requires an integer\n".to_string(),
+                    );
                 }
             }
             "--max-bytes" => {
                 i += 1;
                 if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     max_bytes = n.max(512);
+                    explicit_max_bytes = true;
                 } else {
-                    eprintln!("zing impact: --max-bytes requires an integer");
-                    return ExitCode::from(2);
+                    return (
+                        ExitCode::from(2),
+                        "zing impact: --max-bytes requires an integer\n".to_string(),
+                    );
                 }
             }
             "--context" | "-C" => {
@@ -102,32 +128,45 @@ pub fn run(args: &[String]) -> ExitCode {
                 if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     context_lines = n.min(MAX_CONTEXT_LINES);
                 } else {
-                    eprintln!("zing impact: --context requires an integer");
-                    return ExitCode::from(2);
+                    return (
+                        ExitCode::from(2),
+                        "zing impact: --context requires an integer\n".to_string(),
+                    );
                 }
             }
+            "--slice" => slice_mode = true,
             "-h" | "--help" => {
-                eprintln!(
-                    "Usage: zing impact [--also <dir>...] [-C|--context <0..5>] [--max-hits <N>] [--max-bytes <N>] <symbol|route|table> [project_dir]"
+                return (
+                    ExitCode::SUCCESS,
+                    "Usage: zing impact [--also <dir>...] [-C|--context <0..5>] [--slice] [--max-hits <N>] [--max-bytes <N>] <symbol|route|table> [project_dir]\n".to_string(),
                 );
-                return ExitCode::SUCCESS;
             }
             other if other.starts_with('-') => {
-                eprintln!("zing impact: unknown option '{other}'");
-                return ExitCode::from(2);
+                return (
+                    ExitCode::from(2),
+                    format!("zing impact: unknown option '{other}'\n"),
+                );
             }
             other => positional.push(other.to_string()),
         }
         i += 1;
     }
 
+    if slice_mode && !explicit_max_bytes {
+        max_bytes = DEFAULT_SLICE_MAX_BYTES;
+    }
+
     let Some(query) = positional.first().map(|s| s.trim().to_string()) else {
-        eprintln!("zing impact: specify a <symbol|route|table> query");
-        return ExitCode::from(2);
+        return (
+            ExitCode::from(2),
+            "zing impact: specify a <symbol|route|table> query\n".to_string(),
+        );
     };
     if query.is_empty() {
-        eprintln!("zing impact: query must not be empty");
-        return ExitCode::from(2);
+        return (
+            ExitCode::from(2),
+            "zing impact: query must not be empty\n".to_string(),
+        );
     }
 
     let primary_dir = positional
@@ -160,8 +199,10 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 
     if roots.is_empty() {
-        eprintln!("zing impact: no valid search directories found");
-        return ExitCode::from(2);
+        return (
+            ExitCode::from(2),
+            "zing impact: no valid search directories found\n".to_string(),
+        );
     }
 
     let multi_root = roots.len() > 1;
@@ -197,11 +238,8 @@ pub fn run(args: &[String]) -> ExitCode {
         unique_files.insert(h.display_path.as_str());
     }
 
-    let stdout = io::stdout();
-    let mut w = BufWriter::new(stdout.lock());
-    let _ = writeln!(
-        w,
-        "[zing impact] '{}' -> {} hit(s) across {} file(s) ({} root{})",
+    let mut full_out = format!(
+        "[zing impact] '{}' -> {} hit(s) across {} file(s) ({} root{})\n",
         query,
         total_hits,
         unique_files.len(),
@@ -210,12 +248,10 @@ pub fn run(args: &[String]) -> ExitCode {
     );
 
     if raw_hits.is_empty() {
-        let _ = writeln!(
-            w,
-            "  (no fixed-string hits; try 'rg -n' for regex patterns or broaden the query)"
+        full_out.push_str(
+            "  (no fixed-string hits; try 'rg -n' for regex patterns or broaden the query)\n",
         );
-        let _ = w.flush();
-        return ExitCode::SUCCESS;
+        return (ExitCode::SUCCESS, full_out);
     }
 
     let mut grouped: BTreeMap<ImpactBucket, Vec<&ImpactHit>> = BTreeMap::new();
@@ -257,8 +293,8 @@ pub fn run(args: &[String]) -> ExitCode {
             selected.push(h);
         }
 
-        if context_lines > 0 {
-            // Preserve first-seen file order while merging overlapping context ranges per file
+        if slice_mode || context_lines > 0 {
+            // Preserve first-seen file order while merging overlapping symbol/context ranges per file
             let mut file_order: Vec<&str> = Vec::new();
             let mut by_file: BTreeMap<&str, (&PathBuf, Vec<usize>)> = BTreeMap::new();
             for h in &selected {
@@ -278,7 +314,11 @@ pub fn run(args: &[String]) -> ExitCode {
                 let Ok(content) = fs::read_to_string(abs_path) else {
                     continue;
                 };
-                let block = format_context_block(fp, &content, lines_hit, context_lines);
+                let block = if slice_mode {
+                    format_slice_block(fp, &content, detect_lang(abs_path), lines_hit)
+                } else {
+                    format_context_block(fp, &content, lines_hit, context_lines)
+                };
                 if out.len() + block.len() > max_bytes {
                     truncated = true;
                     break 'outer;
@@ -311,16 +351,14 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     }
 
-    let _ = w.write_all(out.as_bytes());
+    full_out.push_str(&out);
     if truncated {
-        let _ = writeln!(
-            w,
-            "... [capped at {printed_hits}/{total_hits} hits; narrow query or pass --max-hits <N>]"
-        );
+        full_out.push_str(&format!(
+            "... [capped at {printed_hits}/{total_hits} hits ({max_bytes}B); narrow query or pass --max-bytes <N>]\n"
+        ));
     }
-    let _ = w.flush();
 
-    ExitCode::SUCCESS
+    (ExitCode::SUCCESS, full_out)
 }
 
 fn classify_hit(rel_path: &str, snippet: &str, query: &str) -> ImpactBucket {
@@ -700,6 +738,78 @@ fn format_context_block(
     out
 }
 
+/// Resolves hit lines to their enclosing symbol blocks (bounded at MAX_SLICE_SYMBOL_LINES so a
+/// giant function falls back to tight hit-centered context with its signature header).
+fn format_slice_block(
+    display_path: &str,
+    content: &str,
+    lang: Lang,
+    hit_lines: &[usize],
+) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() || hit_lines.is_empty() {
+        return String::new();
+    }
+    let total = lines.len();
+    let syms = extract_symbols(content, lang, None);
+
+    let mut raw_ranges: Vec<(usize, usize, Option<String>)> = Vec::with_capacity(hit_lines.len());
+    for &ln in hit_lines {
+        // Pick the tightest enclosing symbol covering `ln`.
+        let mut enclosing: Option<(usize, usize, &str)> = None;
+        for (sym_start, _indent, sig) in &syms {
+            if *sym_start > ln {
+                break;
+            }
+            let sym_end = find_block_end(content, lang, *sym_start).min(total);
+            if sym_end >= ln {
+                enclosing = Some((*sym_start, sym_end, sig.as_str()));
+            }
+        }
+        if let Some((s, e, sig)) = enclosing {
+            if e.saturating_sub(s) < MAX_SLICE_SYMBOL_LINES {
+                raw_ranges.push((s, e, Some(sig.to_string())));
+            } else {
+                let ws = ln.saturating_sub(FALLBACK_SLICE_CONTEXT).max(1);
+                let we = ln.saturating_add(FALLBACK_SLICE_CONTEXT).min(total).max(ws);
+                raw_ranges.push((ws, we, Some(format!("in: {sig}"))));
+            }
+        } else {
+            let ws = ln.saturating_sub(FALLBACK_SLICE_CONTEXT).max(1);
+            let we = ln.saturating_add(FALLBACK_SLICE_CONTEXT).min(total).max(ws);
+            raw_ranges.push((ws, we, None));
+        }
+    }
+
+    raw_ranges.sort_by_key(|&(s, e, _)| (s, e));
+    let mut merged: Vec<(usize, usize, Option<String>)> = Vec::with_capacity(raw_ranges.len());
+    for (s, e, label) in raw_ranges {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1.saturating_add(1) {
+                last.1 = last.1.max(e);
+                if last.2.is_none() {
+                    last.2 = label;
+                }
+                continue;
+            }
+        }
+        merged.push((s, e, label));
+    }
+
+    let mut out = String::new();
+    for (start, end, label) in merged {
+        if let Some(sig) = label {
+            out.push_str(&format!("  {display_path}:L{start}-L{end}  ({sig})\n"));
+        } else {
+            out.push_str(&format!("  {display_path}:L{start}-L{end}\n"));
+        }
+        for ln in start..=end {
+            out.push_str(&format!("    {ln}: {}\n", lines[ln - 1]));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,5 +908,38 @@ mod tests {
         assert!(contains_bytes(b"prefix_Token_end", b"token_end", false));
         assert!(!contains_bytes(b"prefix_Token_end", b"token_end", true));
         assert!(!contains_bytes(b"abcb", b"abce", true));
+    }
+
+    #[test]
+    fn slice_block_extracts_enclosing_function_and_deduplicates_hits() {
+        let src = "\
+pub fn helper(a: i32) -> i32 {
+    let x = a + 1;
+    let y = x + a;
+    y
+}
+
+pub fn other() -> i32 {
+    0
+}
+";
+        let block = format_slice_block("src/lib.rs", src, Lang::Rust, &[2, 3]);
+        assert_eq!(block.matches("src/lib.rs:L1-L5").count(), 1);
+        assert!(block.contains("(pub fn helper(a: i32) -> i32)"));
+        assert!(block.contains("    3:     let y = x + a;"));
+        assert!(!block.contains("other"));
+    }
+
+    #[test]
+    fn slice_block_falls_back_to_window_on_giant_function() {
+        let mut src = String::from("pub fn huge() {\n");
+        for i in 1..=80 {
+            src.push_str(&format!("    let v{i} = {i};\n"));
+        }
+        src.push_str("}\n");
+        let block = format_slice_block("src/huge.rs", &src, Lang::Rust, &[45]);
+        assert!(block.contains("src/huge.rs:L41-L49"));
+        assert!(block.contains("(in: pub fn huge())"));
+        assert!(!block.contains("let v1 = 1;"));
     }
 }

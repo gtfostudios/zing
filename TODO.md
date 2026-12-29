@@ -1,6 +1,6 @@
 # Roadmap and Open Items (`TODO.md`)
 
-`zing` is currently **pre-1.0 (`v0.1.0`)**. All 14 commands and 20 bundled skills are working and tested with zero external dependencies.
+`zing` is currently **pre-1.0 (`v0.1.0`)**. All 24 commands and 20 bundled skills are working and tested with zero external dependencies.
 
 ## Near-Term (Toward `v0.2.0`)
 

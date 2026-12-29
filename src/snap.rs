@@ -81,6 +81,47 @@ pub fn run(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Non-hook in-process snapshot capture for `zing batch`.
+pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
+    let mut max_bytes = DEFAULT_MAX_BYTES;
+    let mut dir_arg: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--hook" => {
+                return (
+                    ExitCode::from(2),
+                    "zing snap: --hook is not allowed inside zing batch\n".to_string(),
+                );
+            }
+            "--full" => {}
+            "--max-bytes" => {
+                i += 1;
+                if let Some(val) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                    max_bytes = val.max(256);
+                } else {
+                    return (
+                        ExitCode::from(2),
+                        "zing snap: --max-bytes requires an integer\n".to_string(),
+                    );
+                }
+            }
+            other if other.starts_with('-') => {
+                return (
+                    ExitCode::from(2),
+                    format!("zing snap: unknown option '{other}'\n"),
+                );
+            }
+            other => dir_arg = Some(other.to_string()),
+        }
+        i += 1;
+    }
+    let workspace = dir_arg
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    (ExitCode::SUCCESS, build_snapshot(&workspace, max_bytes))
+}
+
 /// Minimal zero-dep extractor for `"workspacePaths":["/path/to/ws", ...]` from hook stdin.
 fn read_workspace_from_hook_stdin() -> Option<PathBuf> {
     let mut buf = String::new();

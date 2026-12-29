@@ -15,9 +15,10 @@ description: >-
 | :--- | :--- |
 | File `≤500L` or known slice | Native `read_file` (batch independent reads in parallel) |
 | Known keyword or error string | `rg -n` directly (never run blind `zing map` ahead of `rg`) |
-| Unfamiliar file **>500L** (no grep term yet) | `zing map --grep "a\|b" [--range] <file1> [file2...]` → targeted `read_file` |
+| Unfamiliar file **>500L** (no grep term yet) | `zing map --grep "a\|b" [--range\|--slice] <file1> [file2...]` → targeted `read_file` |
 | Known symbol in large file(s) | `zing slice [-C <N>] <file> <sym...>` or `<f1>:<s1> <f2>:<s2>` |
-| Shared contract / cross-repo blast radius | `zing impact [-C 2] [--also <repo>...] <symbol\|route\|table> [dir]` |
+| Shared contract / cross-repo blast radius | `zing impact [-C 2\|--slice] [--also <repo>...] <symbol\|route\|table> [dir]` |
+| Multi-query read plan in 1 turn | `zing batch [--max-bytes 8192] "map --grep a --slice f" "impact foo --slice ."` |
 | Line-numbered + signature-anchored diff | `zing diff-context [--staged] [--rev <rev>] [dir] [-- <paths...>]` |
 | 2+ independent lint/test commands | `zing check "cargo fmt --check" "cargo clippy --all-targets -- -D warnings && cargo test"` |
 | End-of-task verification (`≥2` checks) | `zing verify --diff [dir]` (auto-maps changed extensions via `.zing.toml`) |
