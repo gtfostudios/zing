@@ -75,6 +75,15 @@ Add `zing hook` to `~/.gemini/config/hooks.json` (zero extra plugins or MCP tool
         "matcher": "run_command|read_file",
         "hooks": [{ "type": "command", "command": "zing hook pre-tool-use", "timeout": 2 }]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [{ "type": "command", "command": "zing hook post-tool-use", "timeout": 2 }]
+      }
+    ],
+    "Stop": [
+      { "type": "command", "command": "zing hook stop", "timeout": 3 }
     ]
   }
 }
@@ -85,7 +94,8 @@ Add `zing hook` to `~/.gemini/config/hooks.json` (zero extra plugins or MCP tool
 - **`pre-tool-use`**:
   - `run_command`: Verbose-only allowlist (`cargo test/check/clippy/build`, unbounded `git diff/log`, unbounded `rg` without `-A`/`-B`/`-C` context flags, large-dir `ls -l`, `gradlew`, `docker logs`, `bun test`, `pytest`, `phpstan`, `phpunit`, `ruff check`, `gh pr/run/issue`) rewrites cleanly to `rtk <cmd>` (including safe `&&` chains up to 6 segments). Rejects pipes, redirects, `||`, `;`, SSH, `sudo`, and tiny commands.
   - `read_file`: Allows bounded slice reads, configs, markdown, and files `<=24 KB` untouched. Trips once on an unbounded read of a `>24 KB` code file (`>20 KB` for step output logs) or a parallel read burst exceeding `36 KB` within 15 seconds (`ZING_READ_BURST_BYTES`), embedding a compact `zing map` and allowing the exact same path on retry so it never traps an agent.
-- **Instant kill-switches**: `ZING_HOOK_RAW=1` (disables rewrites/read-guard) or `ZING_HOOK_DISABLE=1` (bypasses all `zing hook` events cleanly for A/B benchmarking).
+- **`post-tool-use` + `stop` (concurrency-safe commit guard)**: `post-tool-use` appends each `edit_file`/`write_file` path to this conversation's scratch ledger (`O_APPEND`, ignoring errors/artifacts). On normal turn completion (`NO_TOOL_CALL`, `fullyIdle`, `continuationActive == false`), `stop` runs read-only `git status` (`GIT_OPTIONAL_LOCKS=0`) scoped **only** to those paths (ignoring sibling agents' dirty files) and emits a single continuation nudge if any remain uncommitted (`{}` / 0 tokens when clean).
+- **Instant kill-switches**: `ZING_HOOK_RAW=1` (disables rewrites/read-guard), `ZING_COMMIT_GUARD=0` (disables `post-tool-use`/`stop` commit guard), or `ZING_HOOK_DISABLE=1` (bypasses all `zing hook` events cleanly for A/B benchmarking).
 
 ---
 

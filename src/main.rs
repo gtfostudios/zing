@@ -74,7 +74,7 @@ USAGE:
   zing libs <list|search|show|blueprint|sync|vendor|drift|check> [--config <file>] [args...]
   zing snap [--hook] [--full] [--max-bytes <N>] [dir]
   zing statusline [--stack | --title] [--no-color] [--no-git]
-  zing hook <session-start|pre-invocation|pre-tool-use>
+  zing hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>
   zing tools [--check]
   zing update [--check | --apply]
   zing trace-digest [--list | --fleet [--days <N>]] [--top <N>] [--brain-dir <dir>] [conv_id_prefix | latest]
@@ -101,7 +101,7 @@ SUBCOMMANDS:
   libs          Library registry, mentor cards, stack blueprints, vendoring, drift & leak/hygiene checks
   snap          Print workspace/git snapshot (--hook emits 0-token micro-pulse when clean)
   statusline    Sub-2ms Antigravity CLI statusLine/terminalTitle renderer (quota_bucket + ctx + git)
-  hook          Sub-2ms Antigravity lifecycle hooks (session-start, pre-invocation, pre-tool-use)
+  hook          Sub-2ms Antigravity lifecycle hooks (session-start, pre-invocation, pre-tool-use, post-tool-use, stop)
   tools         List built-in companion CLIs and user tools.toml entries (--check checks releases)
   update        Check 24h cached GitHub release tag and show upgrade command (--apply standalone only)
   trace-digest  Profile transcript.jsonl tokens, --fleet fuel economy & 3-Session Rule candidates

@@ -116,7 +116,7 @@ zing trace-digest --fleet --days 1 --top 15
 ```
 
 ### `zing hook`, `zing tools`, and `zing update`
-- `zing hook <session-start|pre-invocation|pre-tool-use>`: sub-2ms lifecycle hooks (dirty micro-pulse, mid-turn context gauge with once-per-crossing `bucket 2` model nudge, quote-aware `rtk` rewrite skipping `rg` `-A`/`-B`/`-C` context calls, single-shot `>24 KB` code / `>20 KB` step-log / `>36 KB` 15s burst unbounded read guard).
+- `zing hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>`: sub-2ms lifecycle hooks (dirty micro-pulse, mid-turn context gauge with once-per-crossing `bucket 2` model nudge, quote-aware `rtk` rewrite skipping `rg` `-A`/`-B`/`-C` context calls, single-shot `>24 KB` code / `>20 KB` step-log / `>36 KB` 15s burst unbounded read guard, and concurrency-safe `post-tool-use` + `stop` uncommitted-edit guard scoped to the current conversation's edited files).
 - `zing tools [--check]`: lists built-in companion CLIs plus user `tools.toml` entries and optionally checks GitHub release tags.
 - `zing update [--check | --apply]`: checks cached release tags and applies SHA-256-verified standalone updates without overwriting package-manager installs.
 

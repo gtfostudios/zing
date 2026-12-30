@@ -4,6 +4,8 @@
 //! - `session-start`: micro-pulse via `snap::build_hook_micro_pulse` (`{}` when clean/non-git).
 //! - `pre-invocation`: 0-model-token `metadata.user_markdown` nudge at 120k/200k context tokens.
 //! - `pre-tool-use`: verbose-only pure-Rust `rtk` rewrite + single-shot >24 KB code / >20 KB step-log + >36 KB burst `read_file` guard.
+//! - `post-tool-use`: per-conversation `edit_file`/`write_file` path ledger (parallel-safe `O_APPEND`).
+//! - `stop`: concurrency-safe uncommitted-edit guard nudging once per turn (`continuationActive` aware).
 
 use crate::map::{detect_lang, extract_symbols};
 use crate::skill_audit::{parse_mini_json, JsonVal};
@@ -11,8 +13,8 @@ use crate::snap::{build_hook_micro_pulse, extract_first_workspace_path, json_esc
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_CTX_WARN_1: u64 = 120_000;
@@ -45,8 +47,12 @@ pub fn run(args: &[String]) -> ExitCode {
         "session-start" => handle_session_start(&stdin_bytes),
         "pre-invocation" => handle_pre_invocation(&stdin_bytes),
         "pre-tool-use" => handle_pre_tool_use(&stdin_bytes),
+        "post-tool-use" => handle_post_tool_use(&stdin_bytes),
+        "stop" => handle_stop(&stdin_bytes),
         "-h" | "--help" | "" => {
-            eprintln!("Usage: zing hook <session-start|pre-invocation|pre-tool-use>");
+            eprintln!(
+                "Usage: zing hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>"
+            );
             return ExitCode::SUCCESS;
         }
         _ => "{}".to_string(),
@@ -61,7 +67,7 @@ fn disabled_response(sub: &str, flag: Option<&str>) -> Option<&'static str> {
     }
     match sub {
         "pre-tool-use" => Some("{\"decision\":\"allow\"}"),
-        "session-start" | "pre-invocation" => Some("{}"),
+        "session-start" | "pre-invocation" | "post-tool-use" | "stop" => Some("{}"),
         _ => Some("{}"),
     }
 }
@@ -947,6 +953,270 @@ fn get_str<'a>(fields: &'a [(String, JsonVal)], key: &str) -> Option<&'a str> {
     }
 }
 
+fn get_bool(fields: &[(String, JsonVal)], key: &str) -> Option<bool> {
+    match get_field(fields, key)? {
+        JsonVal::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+const TOUCHED_FILES_STATE: &str = ".zing_touched_files";
+const MAX_STOP_LISTED_FILES: usize = 12;
+
+fn commit_guard_disabled() -> bool {
+    commit_guard_flag_disabled(env::var("ZING_COMMIT_GUARD").ok().as_deref())
+}
+
+fn commit_guard_flag_disabled(val: Option<&str>) -> bool {
+    matches!(
+        val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Records file paths modified by `edit_file` / `write_file` in this conversation's scratch ledger.
+/// Always emits `{}` (fail-open, never overwrites tool results).
+fn handle_post_tool_use(stdin_bytes: &[u8]) -> String {
+    if commit_guard_disabled() {
+        return "{}".to_string();
+    }
+    let Ok(raw_str) = std::str::from_utf8(stdin_bytes) else {
+        return "{}".to_string();
+    };
+    let Ok(JsonVal::Obj(fields)) = parse_mini_json(raw_str.trim()) else {
+        return "{}".to_string();
+    };
+    // Skip failed tool invocations so reverted/unapplied edits aren't tracked.
+    if get_str(&fields, "error").is_some_and(|e| !e.trim().is_empty()) {
+        return "{}".to_string();
+    }
+    let Some(JsonVal::Obj(tc)) = get_field(&fields, "toolCall") else {
+        return "{}".to_string();
+    };
+    let name = get_str(tc, "name").unwrap_or("");
+    if !matches!(name, "edit_file" | "write_file") {
+        return "{}".to_string();
+    }
+    let Some(JsonVal::Obj(args)) = get_field(tc, "args") else {
+        return "{}".to_string();
+    };
+    let raw_target = get_str(args, "Path")
+        .or_else(|| get_str(args, "path"))
+        .unwrap_or("")
+        .trim();
+    if raw_target.is_empty() {
+        return "{}".to_string();
+    }
+
+    let resolved = resolve_touched_path(raw_target, get_str(&fields, "cwd"));
+    if is_ignored_touched_path(&resolved, get_str(&fields, "artifactDirectoryPath")) {
+        return "{}".to_string();
+    }
+    let ledger = state_path(&fields, TOUCHED_FILES_STATE);
+    record_path_warned(&ledger, &resolved.to_string_lossy());
+    "{}".to_string()
+}
+
+/// Checks only files edited by *this* conversation across their owning git repos.
+/// Nudges at most once per turn (`continuationActive == false`) and returns `{}` (0 tokens) when clean.
+fn handle_stop(stdin_bytes: &[u8]) -> String {
+    if commit_guard_disabled() {
+        return "{}".to_string();
+    }
+    let Ok(raw_str) = std::str::from_utf8(stdin_bytes) else {
+        return "{}".to_string();
+    };
+    let Ok(JsonVal::Obj(fields)) = parse_mini_json(raw_str.trim()) else {
+        return "{}".to_string();
+    };
+
+    // 1. Gate on clean normal turn completion (never trap errors, cancellations, busy subagents, or loops)
+    if let Some(reason) = get_str(&fields, "terminationReason") {
+        if !reason.is_empty() && reason != "NO_TOOL_CALL" {
+            return "{}".to_string();
+        }
+    }
+    if get_bool(&fields, "continuationActive") == Some(true) {
+        return "{}".to_string();
+    }
+    if get_bool(&fields, "fullyIdle") == Some(false) {
+        return "{}".to_string();
+    }
+
+    // 2. Load and deduplicate this conversation's edited file paths
+    let Some(ledger) = state_path(&fields, TOUCHED_FILES_STATE) else {
+        return "{}".to_string();
+    };
+    let Ok(raw_ledger) = fs::read_to_string(&ledger) else {
+        return "{}".to_string();
+    };
+    let mut unique_paths: Vec<PathBuf> = Vec::new();
+    for line in raw_ledger.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pb = PathBuf::from(trimmed);
+        if !unique_paths.contains(&pb) {
+            unique_paths.push(pb);
+        }
+    }
+    if unique_paths.is_empty() {
+        let _ = fs::remove_file(&ledger);
+        return "{}".to_string();
+    }
+
+    // 3. Group edited paths by owning git root (supports multi-repo turns and git worktrees)
+    let mut repo_groups: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for p in &unique_paths {
+        let Some(root) = find_git_root(p) else {
+            continue;
+        };
+        let Ok(rel) = p.strip_prefix(&root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() {
+            continue;
+        }
+        if let Some((_, list)) = repo_groups.iter_mut().find(|(r, _)| r == &root) {
+            if !list.contains(&rel_str) {
+                list.push(rel_str);
+            }
+        } else {
+            repo_groups.push((root, vec![rel_str]));
+        }
+    }
+
+    // Clear ledger regardless of outcome so intentionally skipped files do not re-nag future Q&A turns;
+    // any subsequent edit will re-record cleanly via PostToolUse.
+    let _ = fs::remove_file(&ledger);
+
+    if repo_groups.is_empty() {
+        return "{}".to_string();
+    }
+
+    // 4. Query git read-only per repo for only the paths this conversation touched
+    let mut dirty_groups: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for (root, rels) in &repo_groups {
+        let dirty = git_dirty_subset(root, rels);
+        if !dirty.is_empty() {
+            dirty_groups.push((root.clone(), dirty));
+        }
+    }
+    if dirty_groups.is_empty() {
+        return "{}".to_string();
+    }
+
+    // 5. Emit a single concise continuation nudge listing only this conversation's dirty paths
+    let cwd_path = get_str(&fields, "cwd").map(Path::new);
+    let summary = format_dirty_summary(&dirty_groups, cwd_path);
+    let reason = format!(
+        "Uncommitted changes remain in files you edited ({summary}). Verify, run secret scan, and commit ONLY these paths (`git add -- <paths> && git commit -m ...`), or briefly explain why they must stay uncommitted."
+    );
+    format!(
+        "{{\"decision\":\"continue\",\"reason\":\"{}\"}}",
+        json_escape(&reason)
+    )
+}
+
+fn resolve_touched_path(raw: &str, cwd: Option<&str>) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(base) = cwd.filter(|s| !s.is_empty()) {
+        Path::new(base).join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn is_ignored_touched_path(path: &Path, artifact_dir: Option<&str>) -> bool {
+    if let Some(art) = artifact_dir.filter(|s| !s.is_empty()) {
+        if path.starts_with(Path::new(art)) {
+            return true;
+        }
+    }
+    path.components().any(|c| c.as_os_str() == ".git")
+}
+
+/// Walks ancestors to find the nearest git root (handles both `.git/` directories and `.git` worktree files).
+fn find_git_root(path: &Path) -> Option<PathBuf> {
+    let start = if path.is_dir() { path } else { path.parent()? };
+    for anc in start.ancestors() {
+        if anc.join(".git").exists() {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Returns the subset of `rel_paths` that are currently modified, staged, deleted, or untracked.
+fn git_dirty_subset(repo_root: &Path, rel_paths: &[String]) -> Vec<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_root)
+        .args(["status", "--porcelain=v1", "-uall", "-z", "--"])
+        .args(rel_paths)
+        // Read-only: avoids .git/index.lock contention with concurrent agents running git commit
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null());
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() || out.stdout.is_empty() {
+        return Vec::new();
+    }
+    parse_porcelain_z_paths(&out.stdout)
+}
+
+fn parse_porcelain_z_paths(raw: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut parts = raw.split(|&b| b == 0);
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let xy = &entry[..2];
+        // Ignore gitignored entries if ever emitted
+        if xy == b"!!" {
+            continue;
+        }
+        let path = String::from_utf8_lossy(&entry[3..]).to_string();
+        if !path.is_empty() && !out.contains(&path) {
+            out.push(path);
+        }
+        // Renames/copies emit a trailing NUL-delimited original path token
+        if xy[0] == b'R' || xy[0] == b'C' {
+            let _ = parts.next();
+        }
+    }
+    out
+}
+
+fn format_dirty_summary(groups: &[(PathBuf, Vec<String>)], cwd: Option<&Path>) -> String {
+    let show_repo_prefix = groups.len() > 1 || cwd.is_some_and(|c| !c.starts_with(&groups[0].0));
+    let mut chunks = Vec::with_capacity(groups.len());
+    for (root, files) in groups {
+        let shown: Vec<&str> = files
+            .iter()
+            .take(MAX_STOP_LISTED_FILES)
+            .map(String::as_str)
+            .collect();
+        let mut list = shown.join(", ");
+        if files.len() > MAX_STOP_LISTED_FILES {
+            list.push_str(&format!(" (+{} more)", files.len() - MAX_STOP_LISTED_FILES));
+        }
+        if show_repo_prefix {
+            let name = root.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
+            chunks.push(format!("{name}: {list}"));
+        } else {
+            chunks.push(list);
+        }
+    }
+    chunks.join("; ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1308,8 +1578,14 @@ mod tests {
         );
         assert_eq!(disabled_response("session-start", Some("1")), Some("{}"));
         assert_eq!(disabled_response("pre-invocation", Some("1")), Some("{}"));
+        assert_eq!(disabled_response("post-tool-use", Some("1")), Some("{}"));
+        assert_eq!(disabled_response("stop", Some("1")), Some("{}"));
         assert_eq!(disabled_response("pre-tool-use", None), None);
         assert_eq!(disabled_response("pre-tool-use", Some("0")), None);
+        assert!(commit_guard_flag_disabled(Some("0")));
+        assert!(commit_guard_flag_disabled(Some("false")));
+        assert!(!commit_guard_flag_disabled(Some("1")));
+        assert!(!commit_guard_flag_disabled(None));
     }
 
     #[test]
@@ -1396,5 +1672,161 @@ mod tests {
         assert!(!settings_has_live_context_ui(
             r#"{"usageIndicators": ["quota"], "statusLine": null}"#
         ));
+    }
+
+    #[test]
+    fn post_tool_use_and_stop_guard_are_concurrency_safe() {
+        let tmp = env::temp_dir().join("zing-hook-stop-commit-guard-test");
+        let _ = fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        let art = tmp.join("art");
+        let outside = tmp.join("outside.txt");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&art).unwrap();
+
+        let git_ok = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !git_ok {
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["config", "user.email", "test@example.com"])
+            .status();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["config", "user.name", "Test"])
+            .status();
+
+        let mine = repo.join("mine.rs");
+        let peer = repo.join("peer.rs");
+        fs::write(&mine, "fn v1() {}\n").unwrap();
+        fs::write(&peer, "fn peer_v1() {}\n").unwrap();
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["add", "--", "mine.rs", "peer.rs"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["commit", "-q", "-m", "init"])
+            .status()
+            .unwrap()
+            .success());
+
+        // Simulate concurrent peer dirtying peer.rs AND this session editing mine.rs + non-git outside.txt + artifact
+        fs::write(&peer, "fn peer_dirty() {}\n").unwrap();
+        fs::write(&mine, "fn v2() {}\n").unwrap();
+        fs::write(&outside, "not in git\n").unwrap();
+        let art_note = art.join("plan.md");
+        fs::write(&art_note, "# Plan\n").unwrap();
+
+        let post_payload = |tool: &str, path: &Path, err: &str| {
+            format!(
+                "{{\"toolCall\":{{\"name\":\"{tool}\",\"args\":{{\"Path\":\"{}\"}}}},\"error\":\"{err}\",\"artifactDirectoryPath\":\"{}\",\"cwd\":\"{}\"}}",
+                path.display(),
+                art.display(),
+                repo.display()
+            )
+        };
+        // Failed edits, non-edit tools, and artifact writes must be ignored
+        assert_eq!(
+            handle_post_tool_use(post_payload("edit_file", &peer, "boom").as_bytes()),
+            "{}"
+        );
+        assert_eq!(
+            handle_post_tool_use(post_payload("read_file", &peer, "").as_bytes()),
+            "{}"
+        );
+        assert_eq!(
+            handle_post_tool_use(post_payload("write_file", &art_note, "").as_bytes()),
+            "{}"
+        );
+        // Valid edits recorded
+        assert_eq!(
+            handle_post_tool_use(post_payload("edit_file", &mine, "").as_bytes()),
+            "{}"
+        );
+        assert_eq!(
+            handle_post_tool_use(post_payload("write_file", &outside, "").as_bytes()),
+            "{}"
+        );
+
+        // Non-normal stop or continuationActive=true or fullyIdle=false must NOT block or wipe ledger
+        let err_stop = format!(
+            "{{\"terminationReason\":\"ERROR\",\"fullyIdle\":true,\"continuationActive\":false,\"artifactDirectoryPath\":\"{}\",\"cwd\":\"{}\"}}",
+            art.display(),
+            repo.display()
+        );
+        assert_eq!(handle_stop(err_stop.as_bytes()), "{}");
+
+        let busy_stop = format!(
+            "{{\"terminationReason\":\"NO_TOOL_CALL\",\"fullyIdle\":false,\"continuationActive\":false,\"artifactDirectoryPath\":\"{}\",\"cwd\":\"{}\"}}",
+            art.display(),
+            repo.display()
+        );
+        assert_eq!(handle_stop(busy_stop.as_bytes()), "{}");
+
+        let cont_stop = format!(
+            "{{\"terminationReason\":\"NO_TOOL_CALL\",\"fullyIdle\":true,\"continuationActive\":true,\"artifactDirectoryPath\":\"{}\",\"cwd\":\"{}\"}}",
+            art.display(),
+            repo.display()
+        );
+        assert_eq!(handle_stop(cont_stop.as_bytes()), "{}");
+
+        // Normal Stop catches ONLY mine.rs (ignores peer.rs and non-git outside.txt) and clears ledger
+        let normal_stop = format!(
+            "{{\"terminationReason\":\"NO_TOOL_CALL\",\"fullyIdle\":true,\"continuationActive\":false,\"artifactDirectoryPath\":\"{}\",\"cwd\":\"{}\"}}",
+            art.display(),
+            repo.display()
+        );
+        let resp = handle_stop(normal_stop.as_bytes());
+        assert!(resp.contains("\"decision\":\"continue\""), "got: {resp}");
+        assert!(resp.contains("mine.rs"), "got: {resp}");
+        assert!(
+            !resp.contains("peer.rs"),
+            "must not flag peer's dirty file: {resp}"
+        );
+        assert!(
+            !resp.contains("outside.txt"),
+            "must not flag non-git file: {resp}"
+        );
+
+        // Second Stop with no new edits passes cleanly (ledger was cleared)
+        assert_eq!(handle_stop(normal_stop.as_bytes()), "{}");
+
+        // Edit + commit mine.rs while peer.rs stays dirty -> Stop passes cleanly with 0 tokens
+        fs::write(&mine, "fn v3() {}\n").unwrap();
+        assert_eq!(
+            handle_post_tool_use(post_payload("edit_file", &mine, "").as_bytes()),
+            "{}"
+        );
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["add", "--", "mine.rs"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["commit", "-q", "-m", "v3"])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(handle_stop(normal_stop.as_bytes()), "{}");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
