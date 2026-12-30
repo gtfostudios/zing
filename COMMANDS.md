@@ -2,6 +2,8 @@
 
 All 24 `zing` subcommands, their key flags, and practical examples.
 
+Most inspection, query, and audit subcommands (`map`, `impact`, `check`, `verify`, `kb`, `libs`, `code-audit`, `skill-audit`, `sql-lint`, `sec-audit`, `plugins`, `env-audit`, `flutter-audit`, `snap`, and `tools`) also accept `--ai` and `--top <N>` (`0` = all) for compact `@zing` + `#section[shown/total]` TSV output with zero ANSI chrome.
+
 ## Core Navigation and Token-Saving Commands
 
 ### `zing map`

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::ai;
 use crate::config::{
     expand_tilde, parse_toml_string, parse_toml_string_array, strip_inline_comment, user_cache_dir,
     user_config_dir, user_home_dir,
@@ -59,7 +60,10 @@ struct KbDoc {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
     let mut use_builtin = false;
+    let mut as_ai = false;
+    let mut top: Option<usize> = None;
     let mut config_override: Option<PathBuf> = None;
     let mut forwarded = Vec::with_capacity(args.len());
 
@@ -70,9 +74,31 @@ pub fn run(args: &[String]) -> ExitCode {
                 use_builtin = true;
                 i += 1;
             }
+            "--ai" => {
+                as_ai = true;
+                i += 1;
+            }
+            "--top" => {
+                match ai::parse_top(args.get(i + 1)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => {
+                        if ai_early {
+                            ai::eprint_err("kb", msg, None);
+                        } else {
+                            eprintln!("zing kb: {msg}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
             "--config" => {
                 let Some(p) = args.get(i + 1) else {
-                    eprintln!("zing kb: --config requires a file path");
+                    if ai_early {
+                        ai::eprint_err("kb", "--config requires a file path", None);
+                    } else {
+                        eprintln!("zing kb: --config requires a file path");
+                    }
                     return ExitCode::from(2);
                 };
                 config_override = Some(expand_tilde(p));
@@ -86,6 +112,14 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 
     if forwarded.is_empty() || matches!(forwarded[0].as_str(), "-h" | "--help" | "help") {
+        if forwarded.is_empty() && as_ai {
+            ai::eprint_err(
+                "kb",
+                "missing subcommand",
+                Some("use search|status|tags|stale|refs|harvest"),
+            );
+            return ExitCode::from(2);
+        }
         print_usage();
         return if forwarded.is_empty() {
             ExitCode::from(2)
@@ -100,13 +134,13 @@ pub fn run(args: &[String]) -> ExitCode {
 
     // 0. Zero-token local transcript research harvester bypasses external backend_cmd.
     if forwarded[0] == "harvest" {
-        return cmd_harvest(&forwarded[1..], cfg_path.as_deref());
+        return cmd_harvest(&forwarded[1..], cfg_path.as_deref(), as_ai, top);
     }
 
     let cfg = load_kb_config(cfg_path.as_deref());
 
-    // 1. Delegate to configured external backend unless --builtin was requested.
-    if !use_builtin {
+    // 1. Delegate to configured external backend unless --builtin or --ai was requested.
+    if !use_builtin && !as_ai {
         if let Some(ref cmd_str) = cfg.backend_cmd {
             if let Some(code) = try_delegate_backend(cmd_str, &cfg, cfg_path.as_deref(), &forwarded)
             {
@@ -126,58 +160,90 @@ pub fn run(args: &[String]) -> ExitCode {
                 .iter()
                 .flat_map(|d| d.tags.iter().map(String::as_str))
                 .collect();
-            println!(
-                "indexed {} docs ({} sections, {} tags) [mode: builtin]",
-                docs.len(),
-                section_count,
-                unique_tags.len()
-            );
+            if as_ai {
+                let mut out = String::new();
+                ai::write_header(
+                    &mut out,
+                    "kb",
+                    &[
+                        ("sub", "index".to_string()),
+                        ("mode", "builtin".to_string()),
+                        ("docs", docs.len().to_string()),
+                        ("sections", section_count.to_string()),
+                        ("tags", unique_tags.len().to_string()),
+                    ],
+                );
+                print!("{out}");
+            } else {
+                println!(
+                    "indexed {} docs ({} sections, {} tags) [mode: builtin]",
+                    docs.len(),
+                    section_count,
+                    unique_tags.len()
+                );
+            }
             ExitCode::SUCCESS
         }
         "status" => {
-            let section_count: usize = docs.iter().map(|d| d.sections.len()).sum();
-            println!("mode:    builtin");
-            println!(
-                "config:  {}",
-                cfg_path
-                    .as_deref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "<none>".to_string())
-            );
-            println!(
-                "backend: {}",
-                cfg.backend_cmd.as_deref().unwrap_or("<builtin>")
-            );
-            println!(
-                "index:   {}",
-                cfg.index_path
-                    .as_deref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "<none>".to_string())
-            );
-            println!(
-                "sources: {}",
-                cfg.sources
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            println!("docs:    {} ({} sections)", docs.len(), section_count);
+            if as_ai {
+                print!("{}", render_status_ai(&docs, &cfg, today, top));
+            } else {
+                let section_count: usize = docs.iter().map(|d| d.sections.len()).sum();
+                println!("mode:    builtin");
+                println!(
+                    "config:  {}",
+                    cfg_path
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<none>".to_string())
+                );
+                println!(
+                    "backend: {}",
+                    cfg.backend_cmd.as_deref().unwrap_or("<builtin>")
+                );
+                println!(
+                    "index:   {}",
+                    cfg.index_path
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<none>".to_string())
+                );
+                println!(
+                    "sources: {}",
+                    cfg.sources
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                println!("docs:    {} ({} sections)", docs.len(), section_count);
+            }
             ExitCode::SUCCESS
         }
         "tags" => {
-            cmd_tags(&docs);
+            if as_ai {
+                print!("{}", render_tags_ai(&docs, top));
+            } else {
+                cmd_tags(&docs);
+            }
             ExitCode::SUCCESS
         }
-        "search" => cmd_search(&docs, &forwarded[1..], today),
+        "search" => cmd_search(&docs, &forwarded[1..], today, as_ai, top),
         "peek" => cmd_peek(&docs, &forwarded[1..], today),
         "get" => cmd_get(&docs, &forwarded[1..], today),
-        "refs" => cmd_refs(&docs, &forwarded[1..]),
-        "stale" => cmd_stale(&docs, &forwarded[1..], today),
+        "refs" => cmd_refs(&docs, &forwarded[1..], as_ai, top),
+        "stale" => cmd_stale(&docs, &forwarded[1..], today, as_ai, top),
         other => {
-            eprintln!("zing kb: unknown subcommand '{other}'");
-            print_usage();
+            if as_ai {
+                ai::eprint_err(
+                    "kb",
+                    &format!("unknown subcommand '{other}'"),
+                    Some("use search|status|tags|stale|refs|harvest"),
+                );
+            } else {
+                eprintln!("zing kb: unknown subcommand '{other}'");
+                print_usage();
+            }
             ExitCode::from(2)
         }
     }
@@ -187,7 +253,7 @@ fn print_usage() {
     eprintln!(
         "\
 USAGE:
-  zing kb [--builtin] [--config <kb.toml>] <subcommand> [args...]
+  zing kb [--builtin] [--config <kb.toml>] [--ai] [--top <N>] <subcommand> [args...]
 
 SUBCOMMANDS:
   index                                   Scan/sync configured Markdown sources
@@ -644,11 +710,190 @@ fn cmd_tags(docs: &[KbDoc]) {
     }
 }
 
-fn cmd_search(docs: &[KbDoc], args: &[String], today: i64) -> ExitCode {
+fn render_status_ai(docs: &[KbDoc], cfg: &KbConfig, today: i64, top: Option<usize>) -> String {
+    let section_count: usize = docs.iter().map(|d| d.sections.len()).sum();
+    let unique_tags: HashSet<&str> = docs
+        .iter()
+        .flat_map(|d| d.tags.iter().map(String::as_str))
+        .collect();
+    let stale_count = docs.iter().filter(|d| is_stale(d, today, None)).count();
+
+    let mut out = String::new();
+    ai::write_header(
+        &mut out,
+        "kb",
+        &[
+            ("sub", "status".to_string()),
+            ("mode", "builtin".to_string()),
+            ("docs", docs.len().to_string()),
+            ("sections", section_count.to_string()),
+            ("tags", unique_tags.len().to_string()),
+            ("stale", stale_count.to_string()),
+            ("sources", cfg.sources.len().to_string()),
+        ],
+    );
+    if !cfg.sources.is_empty() {
+        let total = cfg.sources.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        ai::write_section(&mut out, "sources", shown, total, None, &["path"]);
+        for src in cfg.sources.iter().take(shown) {
+            let s = src.display().to_string();
+            ai::write_row(&mut out, &[(&s, ai::PATH_CAP)]);
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+    out
+}
+
+fn render_tags_ai(docs: &[KbDoc], top: Option<usize>) -> String {
+    let mut cats: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut tags: BTreeMap<&str, usize> = BTreeMap::new();
+    for doc in docs {
+        *cats.entry(&doc.category).or_default() += 1;
+        for t in &doc.tags {
+            *tags.entry(t.as_str()).or_default() += 1;
+        }
+    }
+    let mut cat_list: Vec<_> = cats.into_iter().collect();
+    cat_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut tag_list: Vec<_> = tags.into_iter().collect();
+    tag_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut out = String::new();
+    ai::write_header(
+        &mut out,
+        "kb",
+        &[
+            ("sub", "tags".to_string()),
+            ("docs", docs.len().to_string()),
+            ("cats", cat_list.len().to_string()),
+            ("tags", tag_list.len().to_string()),
+        ],
+    );
+    if !cat_list.is_empty() {
+        let total = cat_list.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        ai::write_section(
+            &mut out,
+            "categories",
+            shown,
+            total,
+            None,
+            &["category", "docs"],
+        );
+        for (c, n) in cat_list.iter().take(shown) {
+            let n_s = n.to_string();
+            ai::write_row(&mut out, &[(c, 48), (&n_s, 0)]);
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+    if !tag_list.is_empty() {
+        let total = tag_list.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        ai::write_section(&mut out, "tags", shown, total, None, &["tag", "docs"]);
+        for (t, n) in tag_list.iter().take(shown) {
+            let n_s = n.to_string();
+            ai::write_row(&mut out, &[(t, 48), (&n_s, 0)]);
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+    out
+}
+
+fn render_search_ai(
+    query: &str,
+    docs_total: usize,
+    scored: &[(f64, &KbDoc)],
+    today: i64,
+    limit: usize,
+) -> String {
+    let total = scored.len();
+    let shown = if limit == 0 { total } else { total.min(limit) };
+    let mut out = String::new();
+    ai::write_header(
+        &mut out,
+        "kb",
+        &[
+            ("sub", "search".to_string()),
+            ("mode", "builtin".to_string()),
+            ("query", query.to_string()),
+            ("hits", total.to_string()),
+            ("docs", docs_total.to_string()),
+        ],
+    );
+    if total > 0 {
+        ai::write_section(
+            &mut out,
+            "hits",
+            shown,
+            total,
+            None,
+            &["id", "score", "cat", "fresh", "tok", "title", "summary"],
+        );
+        for &(score, doc) in scored.iter().take(shown) {
+            let score_s = ai::round2(score);
+            let fresh = freshness_short(doc, today);
+            let tok_s = doc.est_tokens.to_string();
+            ai::write_row(
+                &mut out,
+                &[
+                    (&doc.id, ai::PATH_CAP),
+                    (&score_s, 0),
+                    (&doc.category, 32),
+                    (&fresh, 24),
+                    (&tok_s, 0),
+                    (&doc.title, 64),
+                    (&doc.summary, ai::TEXT_CAP),
+                ],
+            );
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total} | --cat <cat>"),
+        );
+    }
+    out
+}
+
+fn freshness_short(doc: &KbDoc, today: i64) -> String {
+    match doc.verified_at.as_deref().and_then(parse_iso_day) {
+        Some(day) => {
+            let age = (today - day).max(0);
+            if age > doc.freshness_days {
+                format!("stale:{age}d")
+            } else {
+                format!("fresh:{age}d")
+            }
+        }
+        None => "unverified".to_string(),
+    }
+}
+
+fn cmd_search(
+    docs: &[KbDoc],
+    args: &[String],
+    today: i64,
+    as_ai: bool,
+    top: Option<usize>,
+) -> ExitCode {
     let mut tag_filter: Option<String> = None;
     let mut cat_filter: Option<String> = None;
     let mut os_filter: Option<String> = None;
     let mut limit: usize = 10;
+    let mut explicit_limit = false;
     let mut stale_only = false;
     let mut query_parts = Vec::new();
 
@@ -657,7 +902,11 @@ fn cmd_search(docs: &[KbDoc], args: &[String], today: i64) -> ExitCode {
         match args[i].as_str() {
             "--tag" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("zing kb search: --tag requires a value");
+                    if as_ai {
+                        ai::eprint_err("kb search", "--tag requires a value", None);
+                    } else {
+                        eprintln!("zing kb search: --tag requires a value");
+                    }
                     return ExitCode::from(2);
                 };
                 tag_filter = Some(v.to_ascii_lowercase());
@@ -665,7 +914,11 @@ fn cmd_search(docs: &[KbDoc], args: &[String], today: i64) -> ExitCode {
             }
             "--cat" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("zing kb search: --cat requires a value");
+                    if as_ai {
+                        ai::eprint_err("kb search", "--cat requires a value", None);
+                    } else {
+                        eprintln!("zing kb search: --cat requires a value");
+                    }
                     return ExitCode::from(2);
                 };
                 cat_filter = Some(v.to_ascii_lowercase());
@@ -673,7 +926,11 @@ fn cmd_search(docs: &[KbDoc], args: &[String], today: i64) -> ExitCode {
             }
             "--os" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("zing kb search: --os requires a value");
+                    if as_ai {
+                        ai::eprint_err("kb search", "--os requires a value", None);
+                    } else {
+                        eprintln!("zing kb search: --os requires a value");
+                    }
                     return ExitCode::from(2);
                 };
                 os_filter = Some(v.to_ascii_lowercase());
@@ -681,10 +938,15 @@ fn cmd_search(docs: &[KbDoc], args: &[String], today: i64) -> ExitCode {
             }
             "--limit" => {
                 let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
-                    eprintln!("zing kb search: --limit requires a positive integer");
+                    if as_ai {
+                        ai::eprint_err("kb search", "--limit requires a positive integer", None);
+                    } else {
+                        eprintln!("zing kb search: --limit requires a positive integer");
+                    }
                     return ExitCode::from(2);
                 };
                 limit = v.max(1);
+                explicit_limit = true;
                 i += 2;
             }
             "--stale-only" => {
@@ -725,7 +987,11 @@ fn cmd_search(docs: &[KbDoc], args: &[String], today: i64) -> ExitCode {
         .collect();
 
     if candidates.is_empty() {
-        println!("0 hits");
+        if as_ai {
+            print!("{}", render_search_ai(&query, docs.len(), &[], today, 0));
+        } else {
+            println!("0 hits");
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -734,6 +1000,19 @@ fn cmd_search(docs: &[KbDoc], args: &[String], today: i64) -> ExitCode {
     } else {
         score_bm25(&candidates, &q_tokens, &q_lower)
     };
+
+    if as_ai {
+        let cap = match top {
+            Some(n) => n,
+            None if explicit_limit => limit,
+            None => ai::DEFAULT_TOP,
+        };
+        print!(
+            "{}",
+            render_search_ai(&query, docs.len(), &scored, today, cap)
+        );
+        return ExitCode::SUCCESS;
+    }
 
     if scored.is_empty() {
         println!("0 hits for \"{query}\"");
@@ -1019,20 +1298,76 @@ fn cmd_get(docs: &[KbDoc], args: &[String], today: i64) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_refs(docs: &[KbDoc], args: &[String]) -> ExitCode {
+fn cmd_refs(docs: &[KbDoc], args: &[String], as_ai: bool, top: Option<usize>) -> ExitCode {
     let Some(id) = args.first() else {
-        eprintln!("usage: zing kb refs <id>");
+        if as_ai {
+            ai::eprint_err("kb refs", "missing doc id", Some("zing kb refs --ai <id>"));
+        } else {
+            eprintln!("usage: zing kb refs <id>");
+        }
         return ExitCode::from(2);
     };
     let Some(doc) = find_doc(docs, id) else {
-        eprintln!("zing kb: doc '{id}' not found");
+        if as_ai {
+            ai::eprint_err("kb refs", &format!("doc '{id}' not found"), None);
+        } else {
+            eprintln!("zing kb: doc '{id}' not found");
+        }
         return ExitCode::FAILURE;
     };
+    let parent = doc.path.parent().unwrap_or_else(|| Path::new("."));
+    if as_ai {
+        let mut rows: Vec<(&str, &str)> = Vec::with_capacity(doc.refs.len());
+        let mut ok = 0usize;
+        let mut missing = 0usize;
+        for r in &doc.refs {
+            let p = expand_tilde(r);
+            let exists = if p.is_absolute() {
+                p.exists()
+            } else {
+                parent.join(&p).exists() || Path::new(r).exists()
+            };
+            if exists {
+                ok += 1;
+                rows.push(("ok", r.as_str()));
+            } else {
+                missing += 1;
+                rows.push(("missing", r.as_str()));
+            }
+        }
+        let total = rows.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        let mut out = String::new();
+        ai::write_header(
+            &mut out,
+            "kb",
+            &[
+                ("sub", "refs".to_string()),
+                ("id", doc.id.clone()),
+                ("refs", total.to_string()),
+                ("ok", ok.to_string()),
+                ("missing", missing.to_string()),
+            ],
+        );
+        if total > 0 {
+            ai::write_section(&mut out, "refs", shown, total, None, &["status", "path"]);
+            for (st, path) in rows.iter().take(shown) {
+                ai::write_row(&mut out, &[(st, 0), (path, ai::PATH_CAP)]);
+            }
+            ai::write_omitted(
+                &mut out,
+                total.saturating_sub(shown),
+                &format!("--top {total}"),
+            );
+        }
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
+
     if doc.refs.is_empty() {
         println!("{}: no refs", doc.id);
         return ExitCode::SUCCESS;
     }
-    let parent = doc.path.parent().unwrap_or_else(|| Path::new("."));
     println!("refs for {} ({}):", doc.id, doc.refs.len());
     for r in &doc.refs {
         let p = expand_tilde(r);
@@ -1047,13 +1382,73 @@ fn cmd_refs(docs: &[KbDoc], args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_stale(docs: &[KbDoc], args: &[String], today: i64) -> ExitCode {
+fn render_stale_ai(docs: &[KbDoc], stale: &[&KbDoc], today: i64, top: Option<usize>) -> String {
+    let total = stale.len();
+    let fresh = docs.len().saturating_sub(total);
+    let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+    let mut out = String::new();
+    ai::write_header(
+        &mut out,
+        "kb",
+        &[
+            ("sub", "stale".to_string()),
+            ("docs", docs.len().to_string()),
+            ("stale", total.to_string()),
+            ("fresh", fresh.to_string()),
+        ],
+    );
+    if total > 0 {
+        ai::write_section(
+            &mut out,
+            "stale",
+            shown,
+            total,
+            None,
+            &["id", "status", "age_d", "ttl_d", "title"],
+        );
+        for doc in stale.iter().take(shown) {
+            let (st, age_s) = match doc.verified_at.as_deref().and_then(parse_iso_day) {
+                Some(day) => ("stale", (today - day).max(0).to_string()),
+                None => ("unverified", "-".to_string()),
+            };
+            let ttl_s = doc.freshness_days.to_string();
+            ai::write_row(
+                &mut out,
+                &[
+                    (&doc.id, ai::PATH_CAP),
+                    (st, 0),
+                    (&age_s, 0),
+                    (&ttl_s, 0),
+                    (&doc.title, 72),
+                ],
+            );
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+    out
+}
+
+fn cmd_stale(
+    docs: &[KbDoc],
+    args: &[String],
+    today: i64,
+    as_ai: bool,
+    top: Option<usize>,
+) -> ExitCode {
     let mut override_days: Option<i64> = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--days" {
             let Some(n) = args.get(i + 1).and_then(|s| s.parse::<i64>().ok()) else {
-                eprintln!("zing kb stale: --days requires an integer");
+                if as_ai {
+                    ai::eprint_err("kb stale", "--days requires an integer", None);
+                } else {
+                    eprintln!("zing kb stale: --days requires an integer");
+                }
                 return ExitCode::from(2);
             };
             override_days = Some(n.max(0));
@@ -1066,6 +1461,10 @@ fn cmd_stale(docs: &[KbDoc], args: &[String], today: i64) -> ExitCode {
         .iter()
         .filter(|d| is_stale(d, today, override_days))
         .collect();
+    if as_ai {
+        print!("{}", render_stale_ai(docs, &stale, today, top));
+        return ExitCode::SUCCESS;
+    }
     if stale.is_empty() {
         println!("all {} docs fresh", docs.len());
         return ExitCode::SUCCESS;
@@ -1216,7 +1615,12 @@ fn resolve_harvest_brain_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
     None
 }
 
-fn cmd_harvest(args: &[String], cfg_path: Option<&Path>) -> ExitCode {
+fn cmd_harvest(
+    args: &[String],
+    cfg_path: Option<&Path>,
+    as_ai: bool,
+    top: Option<usize>,
+) -> ExitCode {
     let mut opts = HarvestOptions {
         days: 7,
         min_web: 2,
@@ -1227,13 +1631,18 @@ fn cmd_harvest(args: &[String], cfg_path: Option<&Path>) -> ExitCode {
         brain_dir: None,
     };
     let mut min_web_explicit = false;
+    let mut limit_explicit = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--days" => {
                 let Some(n) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
-                    eprintln!("zing kb harvest: --days requires a positive integer");
+                    if as_ai {
+                        ai::eprint_err("kb harvest", "--days requires a positive integer", None);
+                    } else {
+                        eprintln!("zing kb harvest: --days requires a positive integer");
+                    }
                     return ExitCode::from(2);
                 };
                 opts.days = n.max(1);
@@ -1241,7 +1650,15 @@ fn cmd_harvest(args: &[String], cfg_path: Option<&Path>) -> ExitCode {
             }
             "--min-web" => {
                 let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
-                    eprintln!("zing kb harvest: --min-web requires a non-negative integer");
+                    if as_ai {
+                        ai::eprint_err(
+                            "kb harvest",
+                            "--min-web requires a non-negative integer",
+                            None,
+                        );
+                    } else {
+                        eprintln!("zing kb harvest: --min-web requires a non-negative integer");
+                    }
                     return ExitCode::from(2);
                 };
                 opts.min_web = n;
@@ -1250,15 +1667,24 @@ fn cmd_harvest(args: &[String], cfg_path: Option<&Path>) -> ExitCode {
             }
             "--limit" => {
                 let Some(n) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
-                    eprintln!("zing kb harvest: --limit requires a positive integer");
+                    if as_ai {
+                        ai::eprint_err("kb harvest", "--limit requires a positive integer", None);
+                    } else {
+                        eprintln!("zing kb harvest: --limit requires a positive integer");
+                    }
                     return ExitCode::from(2);
                 };
                 opts.limit = n.max(1);
+                limit_explicit = true;
                 i += 2;
             }
             "--brain-dir" => {
                 let Some(p) = args.get(i + 1) else {
-                    eprintln!("zing kb harvest: --brain-dir requires a directory path");
+                    if as_ai {
+                        ai::eprint_err("kb harvest", "--brain-dir requires a directory path", None);
+                    } else {
+                        eprintln!("zing kb harvest: --brain-dir requires a directory path");
+                    }
                     return ExitCode::from(2);
                 };
                 opts.brain_dir = Some(expand_tilde(p));
@@ -1281,7 +1707,11 @@ fn cmd_harvest(args: &[String], cfg_path: Option<&Path>) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("zing kb harvest: unknown option '{other}'");
+                if as_ai {
+                    ai::eprint_err("kb harvest", &format!("unknown option '{other}'"), None);
+                } else {
+                    eprintln!("zing kb harvest: unknown option '{other}'");
+                }
                 return ExitCode::from(2);
             }
         }
@@ -1291,14 +1721,30 @@ fn cmd_harvest(args: &[String], cfg_path: Option<&Path>) -> ExitCode {
     }
 
     let Some(brain_dir) = resolve_harvest_brain_dir(opts.brain_dir.clone()) else {
-        eprintln!("zing kb harvest: could not locate conversation brain directory");
+        if as_ai {
+            ai::eprint_err(
+                "kb harvest",
+                "could not locate conversation brain directory",
+                None,
+            );
+        } else {
+            eprintln!("zing kb harvest: could not locate conversation brain directory");
+        }
         return ExitCode::FAILURE;
     };
     if !brain_dir.is_dir() {
-        eprintln!(
-            "zing kb harvest: brain directory not found: {}",
-            brain_dir.display()
-        );
+        if as_ai {
+            ai::eprint_err(
+                "kb harvest",
+                &format!("brain directory not found: {}", brain_dir.display()),
+                None,
+            );
+        } else {
+            eprintln!(
+                "zing kb harvest: brain directory not found: {}",
+                brain_dir.display()
+            );
+        }
         return ExitCode::FAILURE;
     }
 
@@ -1325,12 +1771,80 @@ fn cmd_harvest(args: &[String], cfg_path: Option<&Path>) -> ExitCode {
         &captured_ids,
     );
 
-    if opts.json_out {
+    if as_ai {
+        let cap = match top {
+            Some(n) => Some(n),
+            None if limit_explicit => Some(opts.limit),
+            None => None,
+        };
+        print!("{}", render_harvest_ai(&opts, &summary, cap));
+    } else if opts.json_out {
         print_harvest_json(&opts, &summary);
     } else {
         print_harvest_text(&opts, &summary);
     }
     ExitCode::SUCCESS
+}
+
+fn render_harvest_ai(
+    opts: &HarvestOptions,
+    summary: &HarvestSummary,
+    top: Option<usize>,
+) -> String {
+    let total = summary.items.len();
+    let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+    let mut out = String::new();
+    ai::write_header(
+        &mut out,
+        "kb",
+        &[
+            ("sub", "harvest".to_string()),
+            ("days", opts.days.to_string()),
+            ("recent", summary.total_recent.to_string()),
+            ("candidates", total.to_string()),
+            ("skipped_captured", summary.skipped_captured.to_string()),
+            ("folded_subagents", summary.folded_subagents.to_string()),
+        ],
+    );
+    if total > 0 {
+        ai::write_section(
+            &mut out,
+            "candidates",
+            shown,
+            total,
+            None,
+            &["conv", "updated", "web", "artifacts", "subagents", "topic"],
+        );
+        for item in summary.items.iter().take(shown) {
+            let short_id = item.conv_id.get(..8).unwrap_or(&item.conv_id);
+            let ts = format_utc_minute(item.mtime_secs);
+            let web_s = item.web_queries.len().to_string();
+            let art_s = item.artifacts.len().to_string();
+            let sub_s = item.subagent_count.to_string();
+            let topic = if !item.prompt.is_empty() {
+                item.prompt.as_str()
+            } else {
+                item.web_queries.first().map(String::as_str).unwrap_or("")
+            };
+            ai::write_row(
+                &mut out,
+                &[
+                    (short_id, 12),
+                    (&ts, 20),
+                    (&web_s, 0),
+                    (&art_s, 0),
+                    (&sub_s, 0),
+                    (topic, ai::TEXT_CAP),
+                ],
+            );
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total} | --days {}", opts.days),
+        );
+    }
+    out
 }
 
 fn is_captured_conv(conv_id: &str, captured: &HashSet<String>) -> bool {
@@ -2070,5 +2584,68 @@ Close handles only after unseal completes.
             assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m, d));
         }
         assert_eq!(format_utc_minute(0), "1970-01-01 00:00");
+    }
+
+    #[test]
+    fn kb_ai_renderers_emit_header_tsv_omission_and_empty_receipts() {
+        let mut doc1 = parse_kb_doc(
+            "standards/http".to_string(),
+            PathBuf::from("/kb/standards/http.md"),
+            "---\ntitle: \"HTTP\tFraming\"\ncategory: standards\ntags: [http, framing]\nverified_at: 2020-01-01\nfreshness_days: 90\nsummary: \"Keep-alive rules\"\n---\n## Rules\nBody.\n",
+            180,
+        );
+        doc1.summary = "Keep-alive\nrules".to_string();
+        let doc2 = parse_kb_doc(
+            "standards/tls".to_string(),
+            PathBuf::from("/kb/standards/tls.md"),
+            "---\ntitle: \"TLS 1.3\"\ncategory: standards\ntags: [tls]\nverified_at: 2099-01-01\nfreshness_days: 180\nsummary: \"Cipher suites\"\n---\n## Notes\nBody.\n",
+            180,
+        );
+        let docs = vec![doc1, doc2];
+        let today = days_from_civil(2026, 12, 30);
+
+        let search = render_search_ai(
+            "http",
+            docs.len(),
+            &[(4.567, &docs[0]), (1.2, &docs[1])],
+            today,
+            1,
+        );
+        let lines: Vec<&str> = search.lines().collect();
+        assert_eq!(
+            lines[0],
+            "@zing cmd=kb sub=search mode=builtin query=http hits=2 docs=2"
+        );
+        assert_eq!(
+            lines[1],
+            "#hits[1/2]\tid\tscore\tcat\tfresh\ttok\ttitle\tsummary"
+        );
+        assert_eq!(lines[2].split('\t').count(), 7);
+        assert!(lines[2].contains("4.57"));
+        assert!(lines[2].contains("HTTP Framing"));
+        assert!(lines[2].contains("Keep-alive rules"));
+        assert_eq!(lines[3], "> omitted=1 next=\"--top 2 | --cat <cat>\"");
+
+        let zero = render_search_ai("nothing", docs.len(), &[], today, 15);
+        assert_eq!(zero.lines().count(), 1);
+        assert_eq!(
+            zero.trim(),
+            "@zing cmd=kb sub=search mode=builtin query=nothing hits=0 docs=2"
+        );
+
+        let stale = render_stale_ai(&docs, &[&docs[0]], today, None);
+        assert!(stale.starts_with("@zing cmd=kb sub=stale docs=2 stale=1 fresh=1\n"));
+        assert!(stale.contains("#stale[1/1]\tid\tstatus\tage_d\tttl_d\ttitle\n"));
+
+        let tags = render_tags_ai(&docs, Some(1));
+        assert!(tags.starts_with("@zing cmd=kb sub=tags docs=2 cats=1 tags=3\n"));
+        assert!(tags.contains("#tags[1/3]\ttag\tdocs\n"));
+        assert!(tags.contains("> omitted=2 next=\"--top 3\""));
+
+        let status = render_status_ai(&docs, &KbConfig::default(), today, None);
+        assert_eq!(
+            status.trim(),
+            "@zing cmd=kb sub=status mode=builtin docs=2 sections=2 tags=3 stale=1 sources=0"
+        );
     }
 }

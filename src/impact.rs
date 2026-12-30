@@ -3,6 +3,7 @@
 //! Collapses multi-turn `rg` exploration loops across a workspace and optional sibling repositories
 //! into a single categorized `file:L<line>` map (Definitions, Schemas, Callers, Tests, Specs).
 
+use crate::ai;
 use crate::map::{detect_lang, extract_symbols, find_block_end, Lang};
 use std::collections::BTreeMap;
 use std::env;
@@ -53,6 +54,16 @@ impl ImpactBucket {
             ImpactBucket::Specs => "SPECS & SKILLS",
         }
     }
+
+    fn slug(self) -> &'static str {
+        match self {
+            ImpactBucket::Definitions => "def",
+            ImpactBucket::Schemas => "schema",
+            ImpactBucket::Callers => "caller",
+            ImpactBucket::Tests => "test",
+            ImpactBucket::Specs => "spec",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -78,12 +89,26 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
+    let ai_early = ai::has_ai_flag(args);
+    let err_out = |msg: &str, hint: Option<&str>| -> (ExitCode, String) {
+        if ai_early {
+            (
+                ExitCode::from(2),
+                format!("{}\n", ai::format_err("impact", msg, hint)),
+            )
+        } else {
+            (ExitCode::from(2), format!("zing impact: {msg}\n"))
+        }
+    };
+
     let mut also_dirs: Vec<PathBuf> = Vec::new();
     let mut max_hits = DEFAULT_MAX_HITS;
     let mut max_bytes = DEFAULT_MAX_BYTES;
     let mut explicit_max_bytes = false;
     let mut context_lines: usize = 0;
     let mut slice_mode = false;
+    let mut as_ai = false;
+    let mut top: Option<usize> = None;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -94,10 +119,7 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
                 if let Some(p) = args.get(i) {
                     also_dirs.push(PathBuf::from(p));
                 } else {
-                    return (
-                        ExitCode::from(2),
-                        "zing impact: --also requires a directory path\n".to_string(),
-                    );
+                    return err_out("--also requires a directory path", None);
                 }
             }
             "--max-hits" => {
@@ -105,10 +127,7 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
                 if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     max_hits = n.clamp(5, 500);
                 } else {
-                    return (
-                        ExitCode::from(2),
-                        "zing impact: --max-hits requires an integer\n".to_string(),
-                    );
+                    return err_out("--max-hits requires an integer", None);
                 }
             }
             "--max-bytes" => {
@@ -117,10 +136,7 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
                     max_bytes = n.max(512);
                     explicit_max_bytes = true;
                 } else {
-                    return (
-                        ExitCode::from(2),
-                        "zing impact: --max-bytes requires an integer\n".to_string(),
-                    );
+                    return err_out("--max-bytes requires an integer", None);
                 }
             }
             "--context" | "-C" => {
@@ -128,23 +144,28 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
                 if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     context_lines = n.min(MAX_CONTEXT_LINES);
                 } else {
-                    return (
-                        ExitCode::from(2),
-                        "zing impact: --context requires an integer\n".to_string(),
-                    );
+                    return err_out("--context requires an integer", None);
                 }
             }
             "--slice" => slice_mode = true,
+            "--ai" => as_ai = true,
+            "--top" => {
+                i += 1;
+                match ai::parse_top(args.get(i)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => return err_out(msg, None),
+                }
+            }
             "-h" | "--help" => {
                 return (
                     ExitCode::SUCCESS,
-                    "Usage: zing impact [--also <dir>...] [-C|--context <0..5>] [--slice] [--max-hits <N>] [--max-bytes <N>] <symbol|route|table> [project_dir]\n".to_string(),
+                    "Usage: zing impact [--also <dir>...] [-C|--context <0..5>] [--slice] [--max-hits <N>] [--max-bytes <N>] [--ai] [--top <N>] <symbol|route|table> [project_dir]\n".to_string(),
                 );
             }
             other if other.starts_with('-') => {
-                return (
-                    ExitCode::from(2),
-                    format!("zing impact: unknown option '{other}'\n"),
+                return err_out(
+                    &format!("unknown option '{other}'"),
+                    Some("run 'zing impact --help'"),
                 );
             }
             other => positional.push(other.to_string()),
@@ -157,16 +178,13 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
     }
 
     let Some(query) = positional.first().map(|s| s.trim().to_string()) else {
-        return (
-            ExitCode::from(2),
-            "zing impact: specify a <symbol|route|table> query\n".to_string(),
+        return err_out(
+            "specify a <symbol|route|table> query",
+            Some("zing impact --ai <symbol> [dir]"),
         );
     };
     if query.is_empty() {
-        return (
-            ExitCode::from(2),
-            "zing impact: query must not be empty\n".to_string(),
-        );
+        return err_out("query must not be empty", None);
     }
 
     let primary_dir = positional
@@ -199,10 +217,7 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
     }
 
     if roots.is_empty() {
-        return (
-            ExitCode::from(2),
-            "zing impact: no valid search directories found\n".to_string(),
-        );
+        return err_out("no valid search directories found", None);
     }
 
     let multi_root = roots.len() > 1;
@@ -233,16 +248,68 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
     }
 
     let total_hits = raw_hits.len();
-    let mut unique_files = std::collections::BTreeSet::new();
-    for h in &raw_hits {
-        unique_files.insert(h.display_path.as_str());
+    let unique_file_count = {
+        let mut unique_files = std::collections::BTreeSet::new();
+        for h in &raw_hits {
+            unique_files.insert(h.display_path.as_str());
+        }
+        unique_files.len()
+    };
+
+    if as_ai {
+        raw_hits.sort_by(|a, b| {
+            a.bucket
+                .cmp(&b.bucket)
+                .then_with(|| a.display_path.cmp(&b.display_path))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total_hits);
+        let mut out = String::with_capacity(128 + shown * 96);
+        ai::write_header(
+            &mut out,
+            "impact",
+            &[
+                ("query", query),
+                ("hits", total_hits.to_string()),
+                ("files", unique_file_count.to_string()),
+                ("roots", roots.len().to_string()),
+            ],
+        );
+        if total_hits > 0 {
+            ai::write_section(
+                &mut out,
+                "hits",
+                shown,
+                total_hits,
+                None,
+                &["bucket", "file", "line", "snippet"],
+            );
+            for h in raw_hits.iter().take(shown) {
+                let line_s = h.line.to_string();
+                ai::write_row(
+                    &mut out,
+                    &[
+                        (h.bucket.slug(), 0),
+                        (&h.display_path, ai::PATH_CAP),
+                        (&line_s, 0),
+                        (&h.snippet, ai::TEXT_CAP),
+                    ],
+                );
+            }
+            ai::write_omitted(
+                &mut out,
+                total_hits.saturating_sub(shown),
+                &format!("--top {total_hits} | --also <dir>"),
+            );
+        }
+        return (ExitCode::SUCCESS, out);
     }
 
     let mut full_out = format!(
         "[zing impact] '{}' -> {} hit(s) across {} file(s) ({} root{})\n",
         query,
         total_hits,
-        unique_files.len(),
+        unique_file_count,
         roots.len(),
         if roots.len() == 1 { "" } else { "s" }
     );
@@ -941,5 +1008,55 @@ pub fn other() -> i32 {
         assert!(block.contains("src/huge.rs:L41-L49"));
         assert!(block.contains("(in: pub fn huge())"));
         assert!(!block.contains("let v1 = 1;"));
+    }
+
+    #[test]
+    fn impact_ai_emits_bucketed_tsv_omission_and_empty_receipts() {
+        let tmp = std::env::temp_dir().join("zing-impact-ai-test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("src/lib.rs"),
+            "pub fn target_fn() {}\nfn caller_one() { target_fn(); }\nfn caller_two() { target_fn(); }\n",
+        )
+        .unwrap();
+
+        let (code, out) = run_captured(&[
+            "--ai".to_string(),
+            "--top".to_string(),
+            "2".to_string(),
+            "target_fn".to_string(),
+            tmp.display().to_string(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(
+            lines[0],
+            "@zing cmd=impact query=target_fn hits=3 files=1 roots=1"
+        );
+        assert_eq!(lines[1], "#hits[2/3]\tbucket\tfile\tline\tsnippet");
+        assert!(lines[2].starts_with("def\t"));
+        assert_eq!(lines[2].split('\t').count(), 4);
+        assert_eq!(lines[4], "> omitted=1 next=\"--top 3 | --also <dir>\"");
+
+        // 0 hits emits affirmative 1-line receipt
+        let (code_zero, out_zero) = run_captured(&[
+            "--ai".to_string(),
+            "nonexistent_symbol_xyz".to_string(),
+            tmp.display().to_string(),
+        ]);
+        assert_eq!(code_zero, ExitCode::SUCCESS);
+        assert_eq!(
+            out_zero.trim(),
+            "@zing cmd=impact query=nonexistent_symbol_xyz hits=0 files=0 roots=1"
+        );
+
+        // Missing query in --ai mode emits !err zing:
+        let (code_err, out_err) = run_captured(&["--ai".to_string()]);
+        assert_eq!(code_err, ExitCode::from(2));
+        assert!(out_err.starts_with("!err zing: impact: "));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -2,6 +2,7 @@
 // Maps detected workspace stacks (15 stack skills) to comment/string/test-aware structural checks,
 // optional `ast-grep` project rules, `--diff` git hunk scoping, and `.agents/audit-baseline.json` ratcheting.
 
+use crate::ai;
 use crate::env_audit::{detect_workspace_stacks, is_runner_scaffolding_rel_path, SKIP_DIRS};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,11 +71,14 @@ enum CommentStyle {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
     let mut target_dir: Option<PathBuf> = None;
     let mut diff_only = false;
     let mut strict = false;
     let mut show_all = false;
     let mut as_json = false;
+    let mut as_ai = false;
+    let mut top: Option<usize> = None;
     let mut errors_only = false;
     let mut write_baseline = false;
     let mut no_baseline = false;
@@ -92,6 +96,21 @@ pub fn run(args: &[String]) -> ExitCode {
             "--strict" => strict = true,
             "--all" => show_all = true,
             "--json" => as_json = true,
+            "--ai" => as_ai = true,
+            "--top" => {
+                i += 1;
+                match ai::parse_top(args.get(i)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => {
+                        if ai_early {
+                            ai::eprint_err("code-audit", msg, None);
+                        } else {
+                            eprintln!("zing code-audit: {msg}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--write-baseline" => write_baseline = true,
             "--no-baseline" => no_baseline = true,
             "--no-cache" => no_cache = true,
@@ -99,7 +118,11 @@ pub fn run(args: &[String]) -> ExitCode {
             "--baseline" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
-                    eprintln!("zing code-audit: --baseline requires a file path");
+                    if ai_early {
+                        ai::eprint_err("code-audit", "--baseline requires a file path", None);
+                    } else {
+                        eprintln!("zing code-audit: --baseline requires a file path");
+                    }
                     return ExitCode::from(2);
                 };
                 baseline_override = Some(PathBuf::from(p));
@@ -107,7 +130,15 @@ pub fn run(args: &[String]) -> ExitCode {
             "--stack" => {
                 i += 1;
                 let Some(raw) = args.get(i) else {
-                    eprintln!("zing code-audit: --stack requires comma-separated stack names");
+                    if ai_early {
+                        ai::eprint_err(
+                            "code-audit",
+                            "--stack requires comma-separated stack names",
+                            None,
+                        );
+                    } else {
+                        eprintln!("zing code-audit: --stack requires comma-separated stack names");
+                    }
                     return ExitCode::from(2);
                 };
                 for part in raw.split(',') {
@@ -123,19 +154,35 @@ pub fn run(args: &[String]) -> ExitCode {
                     Some("error") => errors_only = true,
                     Some("warn") => errors_only = false,
                     _ => {
-                        eprintln!("zing code-audit: --severity expects 'warn' or 'error'");
+                        if ai_early {
+                            ai::eprint_err(
+                                "code-audit",
+                                "--severity expects 'warn' or 'error'",
+                                None,
+                            );
+                        } else {
+                            eprintln!("zing code-audit: --severity expects 'warn' or 'error'");
+                        }
                         return ExitCode::from(2);
                     }
                 }
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: zing code-audit [--diff] [--stack <s1,s2>] [--severity warn|error] [--strict] [--all] [--json] [--baseline <file>] [--write-baseline] [--no-baseline] [--no-cache] [--include-scaffolding] [project_dir]"
+                    "Usage: zing code-audit [--diff] [--stack <s1,s2>] [--severity warn|error] [--strict] [--all] [--json | --ai] [--top <N>] [--baseline <file>] [--write-baseline] [--no-baseline] [--no-cache] [--include-scaffolding] [project_dir]"
                 );
                 return ExitCode::SUCCESS;
             }
             other if other.starts_with('-') => {
-                eprintln!("zing code-audit: unknown flag '{other}'");
+                if ai_early {
+                    ai::eprint_err(
+                        "code-audit",
+                        &format!("unknown flag '{other}'"),
+                        Some("run 'zing code-audit --help'"),
+                    );
+                } else {
+                    eprintln!("zing code-audit: unknown flag '{other}'");
+                }
                 return ExitCode::from(2);
             }
             other => target_dir = Some(PathBuf::from(other)),
@@ -147,7 +194,15 @@ pub fn run(args: &[String]) -> ExitCode {
         .or_else(|| env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     if !root.is_dir() {
-        eprintln!("zing code-audit: '{}' is not a directory", root.display());
+        if ai_early {
+            ai::eprint_err(
+                "code-audit",
+                &format!("'{}' is not a directory", root.display()),
+                None,
+            );
+        } else {
+            eprintln!("zing code-audit: '{}' is not a directory", root.display());
+        }
         return ExitCode::from(2);
     }
 
@@ -343,8 +398,28 @@ pub fn run(args: &[String]) -> ExitCode {
         .filter(|f| f.severity == Severity::Warn)
         .count();
 
-    // 5. Render JSON or grouped token-minimal human/LLM scorecard
-    if as_json {
+    // 5. Render AI-compact, JSON, or grouped human scorecard
+    if as_ai {
+        let effective_top = if show_all && top.is_none() {
+            Some(0)
+        } else {
+            top
+        };
+        print!(
+            "{}",
+            render_ai_report(
+                files.len(),
+                elapsed_ms,
+                diff_only,
+                &active_stacks,
+                err_count,
+                warn_count,
+                suppressed_baseline,
+                &active_findings,
+                effective_top,
+            )
+        );
+    } else if as_json {
         print_json_output(
             &root,
             files.len(),
@@ -375,6 +450,74 @@ pub fn run(args: &[String]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_ai_report(
+    files_scanned: usize,
+    elapsed_ms: u128,
+    diff_only: bool,
+    stacks: &BTreeSet<String>,
+    err_count: usize,
+    warn_count: usize,
+    suppressed_baseline: usize,
+    findings: &[Finding],
+    top: Option<usize>,
+) -> String {
+    let total = findings.len();
+    let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+    let stacks_str = if stacks.is_empty() {
+        "none".to_string()
+    } else {
+        stacks.iter().cloned().collect::<Vec<_>>().join(",")
+    };
+    let mut out = String::with_capacity(128 + shown * 112);
+    ai::write_header(
+        &mut out,
+        "code-audit",
+        &[
+            (
+                "mode",
+                if diff_only { "diff" } else { "workspace" }.to_string(),
+            ),
+            ("files", files_scanned.to_string()),
+            ("stacks", stacks_str),
+            ("errors", err_count.to_string()),
+            ("warns", warn_count.to_string()),
+            ("baseline_suppressed", suppressed_baseline.to_string()),
+            ("ms", elapsed_ms.to_string()),
+        ],
+    );
+    if total > 0 {
+        ai::write_section(
+            &mut out,
+            "findings",
+            shown,
+            total,
+            None,
+            &["sev", "rule", "file", "line", "skill", "summary"],
+        );
+        for f in findings.iter().take(shown) {
+            let line_s = f.line.to_string();
+            ai::write_row(
+                &mut out,
+                &[
+                    (f.severity.as_str(), 0),
+                    (&f.rule_id, 32),
+                    (&f.rel_path, ai::PATH_CAP),
+                    (&line_s, 0),
+                    (&f.skill, 32),
+                    (&f.summary, ai::TEXT_CAP),
+                ],
+            );
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total} | --severity error"),
+        );
+    }
+    out
 }
 
 type DiffRangeMap = BTreeMap<String, Option<Vec<(usize, usize)>>>;
@@ -2174,5 +2317,55 @@ mod tests {
             ..exe_stamp
         };
         assert!(AuditCache::parse_tsv(&encoded, other_exe).is_none());
+    }
+
+    #[test]
+    fn code_audit_ai_report_emits_tsv_omission_and_clean_receipt() {
+        let mut stacks = BTreeSet::new();
+        stacks.insert("rust".to_string());
+
+        let clean = render_ai_report(4, 3, true, &stacks, 0, 0, 0, &[], None);
+        assert_eq!(
+            clean.trim(),
+            "@zing cmd=code-audit mode=diff files=4 stacks=rust errors=0 warns=0 baseline_suppressed=0 ms=3"
+        );
+
+        let findings = vec![
+            Finding {
+                rule_id: Cow::Borrowed("RUST001"),
+                severity: Severity::Error,
+                skill: Cow::Borrowed("rust-standards"),
+                summary: Cow::Borrowed("bad\tcall\nfound"),
+                rel_path: "src/lib.rs".to_string(),
+                line: 10,
+                snippet: String::new(),
+            },
+            Finding {
+                rule_id: Cow::Borrowed("RUST002"),
+                severity: Severity::Warn,
+                skill: Cow::Borrowed("rust-standards"),
+                summary: Cow::Borrowed("second warning"),
+                rel_path: "src/main.rs".to_string(),
+                line: 22,
+                snippet: String::new(),
+            },
+        ];
+        let out = render_ai_report(4, 7, false, &stacks, 1, 1, 0, &findings, Some(1));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[0],
+            "@zing cmd=code-audit mode=workspace files=4 stacks=rust errors=1 warns=1 baseline_suppressed=0 ms=7"
+        );
+        assert_eq!(
+            lines[1],
+            "#findings[1/2]\tsev\trule\tfile\tline\tskill\tsummary"
+        );
+        assert_eq!(lines[2].split('\t').count(), 6);
+        assert_eq!(
+            lines[2],
+            "error\tRUST001\tsrc/lib.rs\t10\trust-standards\tbad call found"
+        );
+        assert_eq!(lines[3], "> omitted=1 next=\"--top 2 | --severity error\"");
     }
 }

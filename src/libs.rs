@@ -15,6 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use crate::ai;
 use crate::config::{
     expand_tilde, load_project_config, parse_toml_string, parse_toml_string_array,
     strip_inline_comment, user_config_dir,
@@ -43,25 +44,61 @@ struct LibMetaExtras {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
     let mut config_override: Option<PathBuf> = None;
+    let mut as_ai = false;
+    let mut top: Option<usize> = None;
     let mut forwarded = Vec::with_capacity(args.len());
 
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--config" {
-            let Some(p) = args.get(i + 1) else {
-                eprintln!("zing libs: --config requires a file path");
-                return ExitCode::from(2);
-            };
-            config_override = Some(expand_tilde(p));
-            i += 2;
-        } else {
-            forwarded.push(args[i].clone());
-            i += 1;
+        match args[i].as_str() {
+            "--config" => {
+                let Some(p) = args.get(i + 1) else {
+                    if ai_early {
+                        ai::eprint_err("libs", "--config requires a file path", None);
+                    } else {
+                        eprintln!("zing libs: --config requires a file path");
+                    }
+                    return ExitCode::from(2);
+                };
+                config_override = Some(expand_tilde(p));
+                i += 2;
+            }
+            "--ai" => {
+                as_ai = true;
+                i += 1;
+            }
+            "--top" => {
+                match ai::parse_top(args.get(i + 1)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => {
+                        if ai_early {
+                            ai::eprint_err("libs", msg, None);
+                        } else {
+                            eprintln!("zing libs: {msg}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 2;
+            }
+            other => {
+                forwarded.push(other.to_string());
+                i += 1;
+            }
         }
     }
 
     if forwarded.is_empty() || matches!(forwarded[0].as_str(), "-h" | "--help" | "help") {
+        if forwarded.is_empty() && as_ai {
+            ai::eprint_err(
+                "libs",
+                "missing subcommand",
+                Some("use list|search|check|drift"),
+            );
+            return ExitCode::from(2);
+        }
         print_usage();
         return if forwarded.is_empty() {
             ExitCode::from(2)
@@ -80,17 +117,25 @@ pub fn run(args: &[String]) -> ExitCode {
         .unwrap_or_default();
 
     match forwarded[0].as_str() {
-        "list" => cmd_list(&libs, &forwarded[1..]),
-        "search" => cmd_search(&libs, &forwarded[1..]),
+        "list" => cmd_list(&libs, &forwarded[1..], as_ai, top),
+        "search" => cmd_search(&libs, &forwarded[1..], as_ai, top),
         "show" => cmd_show(&libs, &forwarded[1..]),
         "blueprint" => cmd_blueprint(&libs, &forwarded[1..]),
         "sync" => cmd_sync(&libs, cfg_path.as_deref(), &forwarded[1..]),
         "vendor" => cmd_vendor(&libs, &forwarded[1..]),
-        "drift" => cmd_drift(&libs, &forwarded[1..]),
-        "check" => cmd_check(&libs, &forwarded[1..]),
+        "drift" => cmd_drift(&libs, &forwarded[1..], as_ai, top),
+        "check" => cmd_check(&libs, &forwarded[1..], as_ai, top),
         other => {
-            eprintln!("zing libs: unknown subcommand '{other}'");
-            print_usage();
+            if as_ai {
+                ai::eprint_err(
+                    "libs",
+                    &format!("unknown subcommand '{other}'"),
+                    Some("use list|search|check|drift"),
+                );
+            } else {
+                eprintln!("zing libs: unknown subcommand '{other}'");
+                print_usage();
+            }
             ExitCode::from(2)
         }
     }
@@ -100,7 +145,7 @@ fn print_usage() {
     eprintln!(
         "\
 USAGE:
-  zing libs [--config <libs.toml>] <subcommand> [args...]
+  zing libs [--config <libs.toml>] [--ai] [--top <N>] <subcommand> [args...]
 
 SUBCOMMANDS:
   list [--tier public|private] [--lang <l>]              List registered reusable libraries
@@ -382,7 +427,56 @@ fn parse_cargo_package_meta(raw: &str) -> (Option<String>, Option<String>, Vec<S
     (name, version, features)
 }
 
-fn cmd_list(libs: &[LibEntry], args: &[String]) -> ExitCode {
+fn render_list_ai(shown_libs: &[&LibEntry], top: Option<usize>) -> String {
+    let total = shown_libs.len();
+    let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+    let mut out = String::new();
+    ai::write_header(
+        &mut out,
+        "libs",
+        &[("sub", "list".to_string()), ("total", total.to_string())],
+    );
+    if total > 0 {
+        ai::write_section(
+            &mut out,
+            "libs",
+            shown,
+            total,
+            None,
+            &["name", "tier", "lang", "ver", "capabilities"],
+        );
+        for lib in shown_libs.iter().take(shown) {
+            let caps = if lib.capabilities.is_empty() {
+                lib.notes.clone()
+            } else {
+                lib.capabilities.join(",")
+            };
+            let lang_col = if lib.bindings.is_empty() {
+                lib.lang.clone()
+            } else {
+                lib.bindings.join("/")
+            };
+            ai::write_row(
+                &mut out,
+                &[
+                    (&lib.name, 32),
+                    (&lib.tier, 16),
+                    (&lang_col, 24),
+                    (&lib.version, 16),
+                    (&caps, ai::TEXT_CAP),
+                ],
+            );
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total} | --tier public|private"),
+        );
+    }
+    out
+}
+
+fn cmd_list(libs: &[LibEntry], args: &[String], as_ai: bool, top: Option<usize>) -> ExitCode {
     let mut tier_filter: Option<String> = None;
     let mut lang_filter: Option<String> = None;
     let mut i = 0;
@@ -390,7 +484,11 @@ fn cmd_list(libs: &[LibEntry], args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--tier" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("zing libs list: --tier requires public or private");
+                    if as_ai {
+                        ai::eprint_err("libs list", "--tier requires public or private", None);
+                    } else {
+                        eprintln!("zing libs list: --tier requires public or private");
+                    }
                     return ExitCode::from(2);
                 };
                 tier_filter = Some(v.to_ascii_lowercase());
@@ -398,7 +496,11 @@ fn cmd_list(libs: &[LibEntry], args: &[String]) -> ExitCode {
             }
             "--lang" => {
                 let Some(v) = args.get(i + 1) else {
-                    eprintln!("zing libs list: --lang requires a language name");
+                    if as_ai {
+                        ai::eprint_err("libs list", "--lang requires a language name", None);
+                    } else {
+                        eprintln!("zing libs list: --lang requires a language name");
+                    }
                     return ExitCode::from(2);
                 };
                 lang_filter = Some(v.to_ascii_lowercase());
@@ -420,6 +522,11 @@ fn cmd_list(libs: &[LibEntry], args: &[String]) -> ExitCode {
                 })
         })
         .collect();
+
+    if as_ai {
+        print!("{}", render_list_ai(&shown, top));
+        return ExitCode::SUCCESS;
+    }
 
     if shown.is_empty() {
         println!("0 libraries registered");
@@ -445,7 +552,72 @@ fn cmd_list(libs: &[LibEntry], args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_search(libs: &[LibEntry], args: &[String]) -> ExitCode {
+fn render_search_ai(query: &str, hits: &[(usize, &LibEntry)], top: Option<usize>) -> String {
+    let total = hits.len();
+    let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+    let mut out = String::new();
+    ai::write_header(
+        &mut out,
+        "libs",
+        &[
+            ("sub", "search".to_string()),
+            ("query", query.to_string()),
+            ("hits", total.to_string()),
+        ],
+    );
+    if total > 0 {
+        ai::write_section(
+            &mut out,
+            "libs",
+            shown,
+            total,
+            None,
+            &[
+                "name",
+                "score",
+                "tier",
+                "lang",
+                "ver",
+                "capabilities",
+                "replaces",
+            ],
+        );
+        for &(score, lib) in hits.iter().take(shown) {
+            let score_s = score.to_string();
+            let lang_col = if lib.bindings.is_empty() {
+                lib.lang.clone()
+            } else {
+                lib.bindings.join("/")
+            };
+            let caps = if lib.capabilities.is_empty() {
+                lib.notes.clone()
+            } else {
+                lib.capabilities.join(",")
+            };
+            let replaces = lib.replaces.join(",");
+            ai::write_row(
+                &mut out,
+                &[
+                    (&lib.name, 32),
+                    (&score_s, 0),
+                    (&lib.tier, 16),
+                    (&lang_col, 24),
+                    (&lib.version, 16),
+                    (&caps, ai::TEXT_CAP),
+                    (&replaces, 48),
+                ],
+            );
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+    out
+}
+
+fn cmd_search(libs: &[LibEntry], args: &[String], as_ai: bool, top: Option<usize>) -> ExitCode {
     let mut as_json = false;
     let mut terms = Vec::new();
     for a in args {
@@ -456,9 +628,18 @@ fn cmd_search(libs: &[LibEntry], args: &[String]) -> ExitCode {
         }
     }
     if terms.is_empty() {
-        eprintln!("usage: zing libs search [--json] <query...>");
+        if as_ai {
+            ai::eprint_err(
+                "libs search",
+                "missing search query",
+                Some("zing libs search --ai <query>"),
+            );
+        } else {
+            eprintln!("usage: zing libs search [--json] <query...>");
+        }
         return ExitCode::from(2);
     }
+    let query = terms.join(" ");
     let mut hits = Vec::new();
     for lib in libs {
         let hay = format!(
@@ -480,6 +661,11 @@ fn cmd_search(libs: &[LibEntry], args: &[String]) -> ExitCode {
         }
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+
+    if as_ai {
+        print!("{}", render_search_ai(&query, &hits, top));
+        return ExitCode::SUCCESS;
+    }
 
     if as_json {
         print!("[");
@@ -1082,7 +1268,7 @@ fn parse_vendor_provenance(raw: &str) -> VendorProvenance {
     p
 }
 
-fn cmd_drift(libs: &[LibEntry], args: &[String]) -> ExitCode {
+fn cmd_drift(libs: &[LibEntry], args: &[String], as_ai: bool, top: Option<usize>) -> ExitCode {
     let root = args
         .first()
         .map(|s| expand_tilde(s))
@@ -1092,6 +1278,14 @@ fn cmd_drift(libs: &[LibEntry], args: &[String]) -> ExitCode {
     collect_named_files(&root, ".zing-vendor.toml", 0, 4, &mut vendor_files);
     vendor_files.sort();
 
+    struct VendorRow {
+        rel: String,
+        upstream: String,
+        rev: String,
+        local_edits: usize,
+        upstream_edits: usize,
+    }
+    let mut vendor_rows: Vec<VendorRow> = Vec::new();
     let mut drifted = 0usize;
     for vf in &vendor_files {
         let Ok(raw) = fs::read_to_string(vf) else {
@@ -1124,25 +1318,23 @@ fn cmd_drift(libs: &[LibEntry], args: &[String]) -> ExitCode {
             }
         }
 
-        let status = if local_edits == 0 && upstream_edits == 0 {
-            "IN-SYNC".to_string()
-        } else {
+        if local_edits > 0 || upstream_edits > 0 {
             drifted += 1;
-            format!("DRIFT (local_edits={local_edits}, upstream_updates={upstream_edits})")
-        };
-        println!(
-            "VENDOR {:<32} <- {}@{} : {status}",
-            rel.display(),
-            prov.upstream,
-            prov.upstream_rev
-        );
+        }
+        vendor_rows.push(VendorRow {
+            rel: rel.display().to_string(),
+            upstream: prov.upstream,
+            rev: prov.upstream_rev,
+            local_edits,
+            upstream_edits,
+        });
     }
 
     // Also inspect Cargo.toml manifests for floating git deps without tag/rev.
     let mut manifests = Vec::new();
     collect_cargo_manifests(&root, 0, &mut manifests);
     manifests.sort();
-    let mut floating = 0usize;
+    let mut floating_rows: Vec<(String, String)> = Vec::new();
     for m in &manifests {
         let Ok(raw) = fs::read_to_string(m) else {
             continue;
@@ -1151,17 +1343,114 @@ fn cmd_drift(libs: &[LibEntry], args: &[String]) -> ExitCode {
         for line in raw.lines() {
             let clean = strip_inline_comment(line).trim();
             if clean.contains("git =") && !clean.contains("tag =") && !clean.contains("rev =") {
-                floating += 1;
-                println!("FLOATING-GIT {}: {}", rel.display(), clean);
+                floating_rows.push((rel.display().to_string(), clean.to_string()));
             }
         }
     }
 
+    if as_ai {
+        let mut out = String::new();
+        ai::write_header(
+            &mut out,
+            "libs",
+            &[
+                ("sub", "drift".to_string()),
+                ("vendored", vendor_rows.len().to_string()),
+                ("drifted", drifted.to_string()),
+                ("floating", floating_rows.len().to_string()),
+            ],
+        );
+        if !vendor_rows.is_empty() {
+            let total = vendor_rows.len();
+            let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+            ai::write_section(
+                &mut out,
+                "vendor",
+                shown,
+                total,
+                None,
+                &[
+                    "path",
+                    "upstream",
+                    "rev",
+                    "status",
+                    "local_edits",
+                    "upstream_edits",
+                ],
+            );
+            for r in vendor_rows.iter().take(shown) {
+                let st = if r.local_edits == 0 && r.upstream_edits == 0 {
+                    "in-sync"
+                } else {
+                    "drift"
+                };
+                let le = r.local_edits.to_string();
+                let ue = r.upstream_edits.to_string();
+                ai::write_row(
+                    &mut out,
+                    &[
+                        (&r.rel, ai::PATH_CAP),
+                        (&r.upstream, 32),
+                        (&r.rev, 16),
+                        (st, 0),
+                        (&le, 0),
+                        (&ue, 0),
+                    ],
+                );
+            }
+            ai::write_omitted(
+                &mut out,
+                total.saturating_sub(shown),
+                &format!("--top {total}"),
+            );
+        }
+        if !floating_rows.is_empty() {
+            let total = floating_rows.len();
+            let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+            ai::write_section(
+                &mut out,
+                "floating",
+                shown,
+                total,
+                None,
+                &["manifest", "dep"],
+            );
+            for (rel, dep) in floating_rows.iter().take(shown) {
+                ai::write_row(&mut out, &[(rel, ai::PATH_CAP), (dep, ai::TEXT_CAP)]);
+            }
+            ai::write_omitted(
+                &mut out,
+                total.saturating_sub(shown),
+                &format!("--top {total}"),
+            );
+        }
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
+
+    for r in &vendor_rows {
+        let status = if r.local_edits == 0 && r.upstream_edits == 0 {
+            "IN-SYNC".to_string()
+        } else {
+            format!(
+                "DRIFT (local_edits={}, upstream_updates={})",
+                r.local_edits, r.upstream_edits
+            )
+        };
+        println!(
+            "VENDOR {:<32} <- {}@{} : {status}",
+            r.rel, r.upstream, r.rev
+        );
+    }
+    for (rel, clean) in &floating_rows {
+        println!("FLOATING-GIT {rel}: {clean}");
+    }
+
     println!(
         "libs drift: {} vendored snapshot(s) ({} drifted), {} floating git dep(s)",
-        vendor_files.len(),
+        vendor_rows.len(),
         drifted,
-        floating
+        floating_rows.len()
     );
     ExitCode::SUCCESS
 }
@@ -1172,7 +1461,52 @@ struct DepUse {
     is_dev: bool,
 }
 
-fn cmd_check(libs: &[LibEntry], args: &[String]) -> ExitCode {
+fn render_check_ai(
+    repo_kind: &str,
+    manifests: usize,
+    errors: &[String],
+    tips: &[String],
+    failed: bool,
+    top: Option<usize>,
+) -> String {
+    let mut rows: Vec<(&str, &str)> = Vec::with_capacity(errors.len() + tips.len());
+    for e in errors {
+        rows.push(("error", e.as_str()));
+    }
+    for t in tips {
+        rows.push(("tip", t.as_str()));
+    }
+    let total = rows.len();
+    let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+
+    let mut out = String::new();
+    ai::write_header(
+        &mut out,
+        "libs",
+        &[
+            ("sub", "check".to_string()),
+            ("repo", repo_kind.to_string()),
+            ("manifests", manifests.to_string()),
+            ("errors", errors.len().to_string()),
+            ("tips", tips.len().to_string()),
+            ("status", if failed { "fail" } else { "pass" }.to_string()),
+        ],
+    );
+    if total > 0 {
+        ai::write_section(&mut out, "findings", shown, total, None, &["sev", "msg"]);
+        for (sev, msg) in rows.iter().take(shown) {
+            ai::write_row(&mut out, &[(sev, 0), (msg, ai::TEXT_CAP)]);
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+    out
+}
+
+fn cmd_check(libs: &[LibEntry], args: &[String], as_ai: bool, top: Option<usize>) -> ExitCode {
     let mut force_public = false;
     let mut strict = false;
     let mut hygiene = false;
@@ -1200,6 +1534,21 @@ fn cmd_check(libs: &[LibEntry], args: &[String]) -> ExitCode {
         errors.extend(hygiene_errs);
     }
 
+    let repo_kind = if is_public { "public" } else { "private" };
+    let failed = !errors.is_empty() || (strict && !tips.is_empty());
+
+    if as_ai {
+        print!(
+            "{}",
+            render_check_ai(repo_kind, manifests.len(), &errors, &tips, failed, top)
+        );
+        return if failed {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+
     for msg in &errors {
         eprintln!("{msg}");
     }
@@ -1207,7 +1556,6 @@ fn cmd_check(libs: &[LibEntry], args: &[String]) -> ExitCode {
         println!("{msg}");
     }
 
-    let repo_kind = if is_public { "public" } else { "private" };
     println!(
         "libs check ({repo_kind}): {} manifest(s), {} error(s), {} tip(s)",
         manifests.len(),
@@ -1215,7 +1563,7 @@ fn cmd_check(libs: &[LibEntry], args: &[String]) -> ExitCode {
         tips.len()
     );
 
-    if !errors.is_empty() || (strict && !tips.is_empty()) {
+    if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -1882,5 +2230,62 @@ demo-lib = { version = "0.4", features = ["fast"] }
         );
         assert!(extras.recipes.get("rust").unwrap().contains("demo-lib"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn libs_ai_renderers_emit_header_tsv_omission_and_empty_receipts() {
+        let a = LibEntry {
+            name: "alpha".to_string(),
+            tier: "public".to_string(),
+            lang: "rust".to_string(),
+            version: "0.2.0".to_string(),
+            capabilities: vec!["codec".to_string(), "fast".to_string()],
+            replaces: vec!["old-codec".to_string()],
+            ..LibEntry::default()
+        };
+        let b = LibEntry {
+            name: "beta".to_string(),
+            tier: "private".to_string(),
+            lang: "rust".to_string(),
+            version: "0.1.0".to_string(),
+            capabilities: vec!["vault".to_string()],
+            ..LibEntry::default()
+        };
+
+        let list = render_list_ai(&[&a, &b], Some(1));
+        let lines: Vec<&str> = list.lines().collect();
+        assert_eq!(lines[0], "@zing cmd=libs sub=list total=2");
+        assert_eq!(lines[1], "#libs[1/2]\tname\ttier\tlang\tver\tcapabilities");
+        assert_eq!(lines[2], "alpha\tpublic\trust\t0.2.0\tcodec,fast");
+        assert_eq!(
+            lines[3],
+            "> omitted=1 next=\"--top 2 | --tier public|private\""
+        );
+
+        let search = render_search_ai("codec", &[(2, &a)], None);
+        assert!(search.starts_with("@zing cmd=libs sub=search query=codec hits=1\n"));
+        assert!(
+            search.contains("#libs[1/1]\tname\tscore\ttier\tlang\tver\tcapabilities\treplaces\n")
+        );
+        assert!(search.contains("alpha\t2\tpublic\trust\t0.2.0\tcodec,fast\told-codec"));
+
+        let check_clean = render_check_ai("public", 1, &[], &[], false, None);
+        assert_eq!(
+            check_clean.trim(),
+            "@zing cmd=libs sub=check repo=public manifests=1 errors=0 tips=0 status=pass"
+        );
+
+        let check_err = render_check_ai(
+            "public",
+            1,
+            &["ERROR [hygiene]: bad\tpath".to_string()],
+            &["TIP: use alpha".to_string()],
+            true,
+            Some(1),
+        );
+        assert!(check_err.contains("status=fail"));
+        assert!(check_err.contains("#findings[1/2]\tsev\tmsg\n"));
+        assert!(check_err.contains("error\tERROR [hygiene]: bad path"));
+        assert!(check_err.contains("> omitted=1 next=\"--top 2\""));
     }
 }

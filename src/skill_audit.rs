@@ -1,3 +1,4 @@
+use crate::ai;
 use crate::config::load_public_blocklist;
 use crate::plugins::discover_inventory;
 use std::collections::BTreeSet;
@@ -97,6 +98,7 @@ struct SkillReport {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
     let mut strict = false;
     let mut telegraphic = false;
     let mut public_mode = false;
@@ -107,6 +109,8 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut skip_managed = false;
     let mut quiet_pass = false;
     let mut doctor_mode = false;
+    let mut as_ai = false;
+    let mut top: Option<usize> = None;
     let mut targets: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
@@ -115,12 +119,31 @@ pub fn run(args: &[String]) -> ExitCode {
             "--strict" => strict = true,
             "--telegraphic" => telegraphic = true,
             "--public" => public_mode = true,
+            "--ai" => as_ai = true,
+            "--top" => {
+                i += 1;
+                match ai::parse_top(args.get(i)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => {
+                        if ai_early {
+                            ai::eprint_err("skill-audit", msg, None);
+                        } else {
+                            eprintln!("zing skill-audit: {msg}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--blocklist" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
                     blocklist_arg = Some(PathBuf::from(p));
                 } else {
-                    eprintln!("zing skill-audit: --blocklist requires a file path");
+                    if ai_early {
+                        ai::eprint_err("skill-audit", "--blocklist requires a file path", None);
+                    } else {
+                        eprintln!("zing skill-audit: --blocklist requires a file path");
+                    }
                     return ExitCode::from(2);
                 }
             }
@@ -131,15 +154,27 @@ pub fn run(args: &[String]) -> ExitCode {
                 if let Some(p) = args.get(i) {
                     diff_before = Some(PathBuf::from(p));
                 } else {
-                    eprintln!("zing skill-audit: --diff requires <before_SKILL.md>");
+                    if ai_early {
+                        ai::eprint_err("skill-audit", "--diff requires <before_SKILL.md>", None);
+                    } else {
+                        eprintln!("zing skill-audit: --diff requires <before_SKILL.md>");
+                    }
                     return ExitCode::from(2);
                 }
             }
             "--verify-split" => {
                 if i + 3 >= args.len() {
-                    eprintln!(
-                        "zing skill-audit: --verify-split requires 3 paths: <original.md> <public.md> <private.md>"
-                    );
+                    if ai_early {
+                        ai::eprint_err(
+                            "skill-audit",
+                            "--verify-split requires 3 paths: <original.md> <public.md> <private.md>",
+                            None,
+                        );
+                    } else {
+                        eprintln!(
+                            "zing skill-audit: --verify-split requires 3 paths: <original.md> <public.md> <private.md>"
+                        );
+                    }
                     return ExitCode::from(2);
                 }
                 verify_split = Some((
@@ -153,7 +188,7 @@ pub fn run(args: &[String]) -> ExitCode {
             "--issues-only" | "-q" => quiet_pass = true,
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: zing skill-audit [--strict] [--telegraphic] [--public] [--blocklist <file>] [--check-git] [--diff <before.md>] [--verify-split <orig.md> <pub.md> <priv.md>] [--doctor [workspace]] [--skip-managed] [--issues-only] [dir_or_SKILL.md...]"
+                    "Usage: zing skill-audit [--strict] [--telegraphic] [--public] [--blocklist <file>] [--check-git] [--diff <before.md>] [--verify-split <orig.md> <pub.md> <priv.md>] [--doctor [workspace]] [--skip-managed] [--issues-only] [--ai] [--top <N>] [dir_or_SKILL.md...]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -185,11 +220,19 @@ pub fn run(args: &[String]) -> ExitCode {
             .first()
             .cloned()
             .unwrap_or_else(|| PathBuf::from("."));
-        return run_doctor(&ws, strict);
+        return run_doctor(&ws, strict, as_ai, top);
     }
 
     if diff_before.is_some() && targets.len() != 1 {
-        eprintln!("zing skill-audit: --diff <before.md> requires exactly 1 target SKILL.md or skill directory");
+        if as_ai {
+            ai::eprint_err(
+                "skill-audit",
+                "--diff <before.md> requires exactly 1 target SKILL.md or skill directory",
+                None,
+            );
+        } else {
+            eprintln!("zing skill-audit: --diff <before.md> requires exactly 1 target SKILL.md or skill directory");
+        }
         return ExitCode::from(2);
     }
 
@@ -208,7 +251,15 @@ pub fn run(args: &[String]) -> ExitCode {
 
     let skill_files = collect_skill_files(&targets, skip_managed);
     if skill_files.is_empty() {
-        eprintln!("zing skill-audit: no SKILL.md files found");
+        if as_ai {
+            ai::eprint_err(
+                "skill-audit",
+                "no SKILL.md files found",
+                Some("pass a skills directory or SKILL.md path"),
+            );
+        } else {
+            eprintln!("zing skill-audit: no SKILL.md files found");
+        }
         return ExitCode::from(2);
     }
 
@@ -216,7 +267,15 @@ pub fn run(args: &[String]) -> ExitCode {
         Some(p) => match fs::read_to_string(p) {
             Ok(s) => Some(s),
             Err(e) => {
-                eprintln!("zing skill-audit: failed reading {}: {e}", p.display());
+                if as_ai {
+                    ai::eprint_err(
+                        "skill-audit",
+                        &format!("failed reading {}: {e}", p.display()),
+                        None,
+                    );
+                } else {
+                    eprintln!("zing skill-audit: failed reading {}: {e}", p.display());
+                }
                 return ExitCode::from(2);
             }
         },
@@ -264,6 +323,16 @@ pub fn run(args: &[String]) -> ExitCode {
             .then_with(|| b.body_tokens.cmp(&a.body_tokens))
             .then_with(|| a.name.cmp(&b.name))
     });
+
+    if as_ai {
+        let (out, fail_skills, warn_skills) = render_skills_ai(&reports, quiet_pass, top);
+        print!("{out}");
+        return if fail_skills > 0 || (strict && warn_skills > 0) {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
 
     let mut total_desc_chars = 0usize;
     let mut total_lines = 0usize;
@@ -350,6 +419,133 @@ pub fn run(args: &[String]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn render_skills_ai(
+    reports: &[SkillReport],
+    quiet_pass: bool,
+    top: Option<usize>,
+) -> (String, usize, usize) {
+    let mut total_desc_chars = 0usize;
+    let mut total_body_tokens = 0usize;
+    let mut pass_count = 0usize;
+    let mut warn_skills = 0usize;
+    let mut fail_skills = 0usize;
+    let mut all_findings: Vec<(&str, &str, &str)> = Vec::new();
+    let mut visible_skills: Vec<(&SkillReport, &str, usize, usize)> = Vec::new();
+
+    for r in reports {
+        total_desc_chars += r.desc_chars;
+        total_body_tokens += r.body_tokens;
+        let errs = r
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+            .count();
+        let warns = r
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Warn)
+            .count();
+        let status = if errs > 0 {
+            fail_skills += 1;
+            "fail"
+        } else if warns > 0 {
+            warn_skills += 1;
+            "warn"
+        } else {
+            pass_count += 1;
+            "pass"
+        };
+        if !(quiet_pass && status == "pass") {
+            visible_skills.push((r, status, errs, warns));
+        }
+        for f in &r.findings {
+            let sev = match f.severity {
+                Severity::Error => "error",
+                Severity::Warn => "warn",
+            };
+            all_findings.push((r.name.as_str(), sev, f.message.as_str()));
+        }
+    }
+
+    let est_desc_tokens = total_desc_chars.div_ceil(4);
+    let mut out = String::with_capacity(256 + visible_skills.len().min(32) * 80);
+    ai::write_header(
+        &mut out,
+        "skill-audit",
+        &[
+            ("skills", reports.len().to_string()),
+            ("pass", pass_count.to_string()),
+            ("warn", warn_skills.to_string()),
+            ("fail", fail_skills.to_string()),
+            ("findings", all_findings.len().to_string()),
+            ("t1_tok", est_desc_tokens.to_string()),
+            ("t2_tok", total_body_tokens.to_string()),
+        ],
+    );
+
+    if !visible_skills.is_empty() {
+        let total = visible_skills.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        ai::write_section(
+            &mut out,
+            "skills",
+            shown,
+            total,
+            None,
+            &[
+                "status", "name", "lines", "body_tok", "desc_tok", "errs", "warns",
+            ],
+        );
+        for &(r, status, errs, warns) in visible_skills.iter().take(shown) {
+            let lines_s = r.lines.to_string();
+            let body_s = r.body_tokens.to_string();
+            let desc_s = r.desc_chars.div_ceil(4).to_string();
+            let errs_s = errs.to_string();
+            let warns_s = warns.to_string();
+            ai::write_row(
+                &mut out,
+                &[
+                    (status, 0),
+                    (&r.name, 40),
+                    (&lines_s, 0),
+                    (&body_s, 0),
+                    (&desc_s, 0),
+                    (&errs_s, 0),
+                    (&warns_s, 0),
+                ],
+            );
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total} | --issues-only"),
+        );
+    }
+
+    if !all_findings.is_empty() {
+        let total = all_findings.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        ai::write_section(
+            &mut out,
+            "findings",
+            shown,
+            total,
+            None,
+            &["skill", "sev", "msg"],
+        );
+        for &(skill, sev, msg) in all_findings.iter().take(shown) {
+            ai::write_row(&mut out, &[(skill, 40), (sev, 0), (msg, ai::TEXT_CAP)]);
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+
+    (out, fail_skills, warn_skills)
 }
 
 fn is_managed_skill_dir(dir: &Path) -> bool {
@@ -1224,7 +1420,7 @@ fn find_dead_workspace_refs(root: &Path, body: &str, check_scripts: bool) -> Vec
     missing.into_iter().collect()
 }
 
-fn run_doctor(workspace: &Path, strict: bool) -> ExitCode {
+fn run_doctor(workspace: &Path, strict: bool, as_ai: bool, top: Option<usize>) -> ExitCode {
     let root = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let local_dir = root.join(".agents/skills");
     let global_dir = env::var("HOME")
@@ -1513,6 +1709,65 @@ fn run_doctor(workspace: &Path, strict: bool) -> ExitCode {
     }
     warns.extend(inv.mcp_runtime_warnings());
 
+    // Check Antigravity plugin/skill collisions & duplicate SessionStart hooks
+    let plugin_inv = discover_inventory(workspace);
+    for (sk_name, origins) in &plugin_inv.duplicate_skills {
+        warns.push(format!(
+            "Plugin/skill name collision for '{sk_name}': {}",
+            origins.join(" vs ")
+        ));
+    }
+    if plugin_inv.session_start_hooks.len() > 1 {
+        warns.push(format!(
+            "Multiple SessionStart hooks active ({}) — may double-inject workspace context",
+            plugin_inv.session_start_hooks.len()
+        ));
+    }
+
+    if as_ai {
+        let mut issues: Vec<(&str, &str)> = Vec::with_capacity(errs.len() + warns.len());
+        for e in &errs {
+            issues.push(("error", e.as_str()));
+        }
+        for w in &warns {
+            issues.push(("warn", w.as_str()));
+        }
+        let total = issues.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        let mut out = String::new();
+        ai::write_header(
+            &mut out,
+            "skill-audit",
+            &[
+                ("mode", "doctor".to_string()),
+                ("skills", active.len().to_string()),
+                ("mcps", mcp_count.to_string()),
+                ("router_tok", router_tokens.to_string()),
+                ("router_pct", format!("{}%", ai::round1(pct))),
+                ("rules_tok", rules_tokens.to_string()),
+                ("errors", errs.len().to_string()),
+                ("warns", warns.len().to_string()),
+            ],
+        );
+        if total > 0 {
+            ai::write_section(&mut out, "issues", shown, total, None, &["sev", "msg"]);
+            for &(sev, msg) in issues.iter().take(shown) {
+                ai::write_row(&mut out, &[(sev, 0), (msg, ai::TEXT_CAP)]);
+            }
+            ai::write_omitted(
+                &mut out,
+                total.saturating_sub(shown),
+                &format!("--top {total}"),
+            );
+        }
+        print!("{out}");
+        return if !errs.is_empty() || (strict && !warns.is_empty()) {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+
     let local_cnt = active.iter().filter(|(.., loc, _)| *loc).count();
     let global_cnt = active.len() - local_cnt;
     println!("[zing skill-audit --doctor] Workspace: {}", root.display());
@@ -1546,20 +1801,6 @@ fn run_doctor(workspace: &Path, strict: bool) -> ExitCode {
     );
     if let Some(ref bs) = brain_summary {
         println!("  CLI brain storage: {bs}");
-    }
-    // Check Antigravity plugin/skill collisions & duplicate SessionStart hooks
-    let plugin_inv = discover_inventory(workspace);
-    for (sk_name, origins) in &plugin_inv.duplicate_skills {
-        warns.push(format!(
-            "Plugin/skill name collision for '{sk_name}': {}",
-            origins.join(" vs ")
-        ));
-    }
-    if plugin_inv.session_start_hooks.len() > 1 {
-        warns.push(format!(
-            "Multiple SessionStart hooks active ({}) — may double-inject workspace context",
-            plugin_inv.session_start_hooks.len()
-        ));
     }
 
     for e in &errs {
@@ -2980,5 +3221,45 @@ mod tests {
         let warns = check_hook_commands_in_json_str(hooks, "hooks.json", |bin| bin == "zing");
         assert_eq!(warns.len(), 1);
         assert!(warns[0].contains("/nonexistent/missing-hook"));
+    }
+
+    #[test]
+    fn render_skills_ai_emits_skills_and_findings_tsv_with_omission() {
+        let reports = vec![
+            SkillReport {
+                path: PathBuf::from("skills/a/SKILL.md"),
+                name: "alpha".to_string(),
+                managed: false,
+                lines: 40,
+                desc_chars: 120,
+                body_tokens: 300,
+                findings: vec![Finding {
+                    severity: Severity::Error,
+                    message: "leaked\ttoken\nhere".to_string(),
+                }],
+            },
+            SkillReport {
+                path: PathBuf::from("skills/b/SKILL.md"),
+                name: "beta".to_string(),
+                managed: false,
+                lines: 30,
+                desc_chars: 80,
+                body_tokens: 200,
+                findings: vec![],
+            },
+        ];
+        let (out, fails, warns) = render_skills_ai(&reports, false, Some(1));
+        assert_eq!(fails, 1);
+        assert_eq!(warns, 0);
+        assert!(out.starts_with(
+            "@zing cmd=skill-audit skills=2 pass=1 warn=0 fail=1 findings=1 t1_tok=50 t2_tok=500\n"
+        ));
+        assert!(
+            out.contains("#skills[1/2]\tstatus\tname\tlines\tbody_tok\tdesc_tok\terrs\twarns\n")
+        );
+        assert!(out.contains("fail\talpha\t40\t300\t30\t1\t0\n"));
+        assert!(out.contains("> omitted=1 next=\"--top 2 | --issues-only\"\n"));
+        assert!(out.contains("#findings[1/1]\tskill\tsev\tmsg\n"));
+        assert!(out.contains("alpha\terror\tleaked token here\n"));
     }
 }

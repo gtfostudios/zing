@@ -4,6 +4,7 @@
 //! (or smart zero-config defaults), runs selected checks concurrently, and emits a folded
 //! pass/fail scorecard.
 
+use crate::ai;
 use crate::check;
 use crate::config::{self, ZingConfig};
 use std::collections::BTreeSet;
@@ -22,8 +23,11 @@ struct ChangedBuckets {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
     let mut diff_mode = true;
     let mut raw_mode = false;
+    let mut as_ai = false;
+    let mut top: Option<usize> = None;
     let mut max_bytes: usize = 4096;
     let mut dir = ".".to_string();
 
@@ -33,21 +37,50 @@ pub fn run(args: &[String]) -> ExitCode {
             "--diff" => diff_mode = true,
             "--all" => diff_mode = false,
             "--raw" => raw_mode = true,
+            "--ai" => as_ai = true,
+            "--top" => {
+                i += 1;
+                match ai::parse_top(args.get(i)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => {
+                        if ai_early {
+                            ai::eprint_err("verify", msg, None);
+                        } else {
+                            eprintln!("zing verify: {msg}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--max-bytes" => {
                 i += 1;
                 if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     max_bytes = n.max(256);
                 } else {
-                    eprintln!("zing verify: --max-bytes requires an integer");
+                    if ai_early {
+                        ai::eprint_err("verify", "--max-bytes requires an integer", None);
+                    } else {
+                        eprintln!("zing verify: --max-bytes requires an integer");
+                    }
                     return ExitCode::from(2);
                 }
             }
             "-h" | "--help" => {
-                eprintln!("Usage: zing verify [--diff | --all] [--raw] [--max-bytes <N>] [dir]");
+                eprintln!(
+                    "Usage: zing verify [--diff | --all] [--raw] [--max-bytes <N>] [--ai] [--top <N>] [dir]"
+                );
                 return ExitCode::SUCCESS;
             }
             other if other.starts_with('-') => {
-                eprintln!("zing verify: unknown option '{other}'");
+                if ai_early {
+                    ai::eprint_err(
+                        "verify",
+                        &format!("unknown option '{other}'"),
+                        Some("run 'zing verify --help'"),
+                    );
+                } else {
+                    eprintln!("zing verify: unknown option '{other}'");
+                }
                 return ExitCode::from(2);
             }
             other => dir = other.to_string(),
@@ -55,21 +88,56 @@ pub fn run(args: &[String]) -> ExitCode {
         i += 1;
     }
 
+    let mode_label = if diff_mode { "diff" } else { "all" };
     let project_dir = Path::new(&dir);
     let cfg = config::load_project_config(project_dir);
     let files = collect_files(project_dir, diff_mode);
     if diff_mode && files.is_empty() && cfg.verify_always.is_empty() {
-        println!("zing verify: no changed files");
+        if as_ai {
+            let mut out = String::new();
+            ai::write_header(
+                &mut out,
+                "verify",
+                &[
+                    ("mode", mode_label.to_string()),
+                    ("files", "0".to_string()),
+                    ("total", "0".to_string()),
+                    ("pass", "0".to_string()),
+                    ("fail", "0".to_string()),
+                    ("ms", "0".to_string()),
+                ],
+            );
+            print!("{out}");
+        } else {
+            println!("zing verify: no changed files");
+        }
         return ExitCode::SUCCESS;
     }
 
     let buckets = classify_files(&files);
     let cmds = build_commands(project_dir, &cfg, &buckets);
     if cmds.is_empty() {
-        println!(
-            "zing verify: {} file(s) changed, no matching checks configured",
-            buckets.total
-        );
+        if as_ai {
+            let mut out = String::new();
+            ai::write_header(
+                &mut out,
+                "verify",
+                &[
+                    ("mode", mode_label.to_string()),
+                    ("files", buckets.total.to_string()),
+                    ("total", "0".to_string()),
+                    ("pass", "0".to_string()),
+                    ("fail", "0".to_string()),
+                    ("ms", "0".to_string()),
+                ],
+            );
+            print!("{out}");
+        } else {
+            println!(
+                "zing verify: {} file(s) changed, no matching checks configured",
+                buckets.total
+            );
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -77,29 +145,36 @@ pub fn run(args: &[String]) -> ExitCode {
     if raw_mode {
         check_args.push("--raw".to_string());
     }
-    check_args.extend(cmds);
+    if as_ai {
+        check_args.push("--ai".to_string());
+        if let Some(n) = top {
+            check_args.push("--top".to_string());
+            check_args.push(n.to_string());
+        }
+    }
 
     // Run commands inside target project directory when not "."
     if project_dir != Path::new(".") {
-        let wrapped: Vec<String> = check_args
-            .into_iter()
-            .enumerate()
-            .map(|(idx, arg)| {
-                let is_cmd = idx >= if raw_mode { 3 } else { 2 };
-                if is_cmd {
-                    format!(
-                        "cd {} && {arg}",
-                        shell_quote(&project_dir.display().to_string())
-                    )
-                } else {
-                    arg
-                }
-            })
-            .collect();
-        return check::run(&wrapped);
+        let dir_q = shell_quote(&project_dir.display().to_string());
+        for cmd in cmds {
+            check_args.push(format!("cd {dir_q} && {cmd}"));
+        }
+    } else {
+        check_args.extend(cmds);
     }
 
-    check::run(&check_args)
+    if as_ai {
+        check::run_named(
+            &check_args,
+            "verify",
+            &[
+                ("mode", mode_label.to_string()),
+                ("files", buckets.total.to_string()),
+            ],
+        )
+    } else {
+        check::run(&check_args)
+    }
 }
 
 fn collect_files(dir: &Path, diff_mode: bool) -> Vec<String> {

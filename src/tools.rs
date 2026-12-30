@@ -4,6 +4,7 @@
 //! API rate limits), never blocks foreground hooks, never rewrites incompatible shell commands,
 //! and refuses to overwrite package-manager-owned (`Apt`/`Homebrew`) binaries.
 
+use crate::ai;
 use crate::config::{
     parse_toml_string, parse_toml_string_array, strip_inline_comment, user_config_dir,
 };
@@ -1071,21 +1072,146 @@ pub fn run_update(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Handle `zing tools [--check]`.
+/// Handle `zing tools [--check] [--ai] [--top <N>]`.
 pub fn run_tools(args: &[String]) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
     let mut check_remote = false;
-    for a in args {
-        match a.as_str() {
+    let mut as_ai = false;
+    let mut top: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--check" => check_remote = true,
+            "--ai" => as_ai = true,
+            "--top" => {
+                i += 1;
+                match ai::parse_top(args.get(i)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => {
+                        if ai_early {
+                            ai::eprint_err("tools", msg, None);
+                        } else {
+                            eprintln!("zing tools: {msg}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "-h" | "--help" => {
-                eprintln!("Usage: zing tools [--check]");
+                eprintln!("Usage: zing tools [--check] [--ai] [--top <N>]");
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("zing tools: unknown option '{other}'");
+                if ai_early {
+                    ai::eprint_err("tools", &format!("unknown option '{other}'"), None);
+                } else {
+                    eprintln!("zing tools: unknown option '{other}'");
+                }
                 return ExitCode::from(2);
             }
         }
+        i += 1;
+    }
+
+    if as_ai {
+        struct ToolRow {
+            name: String,
+            source: &'static str,
+            status: &'static str,
+            bin: String,
+            replaces: String,
+            latest: String,
+        }
+        let mut rows: Vec<ToolRow> = Vec::new();
+        for b in BUILTIN_TOOLS {
+            let found = find_binary(b.bin).or_else(|| b.alt_bin.and_then(find_binary));
+            let (status, bin) = match found {
+                Some(p) => ("ok", p.display().to_string()),
+                None => ("missing", b.bin.to_string()),
+            };
+            let latest = if check_remote {
+                b.repo
+                    .map(|r| fetch_latest_tag(r).unwrap_or_else(|_| "unreachable".to_string()))
+                    .unwrap_or_else(|| "-".to_string())
+            } else {
+                "-".to_string()
+            };
+            rows.push(ToolRow {
+                name: b.name.to_string(),
+                source: "builtin",
+                status,
+                bin,
+                replaces: b.replaces.join(","),
+                latest,
+            });
+        }
+        for u in load_user_tools() {
+            let found = find_binary(&u.bin);
+            let (status, bin) = match found {
+                Some(p) => ("ok", p.display().to_string()),
+                None => ("missing", u.bin.clone()),
+            };
+            let latest = if check_remote {
+                u.repo
+                    .as_deref()
+                    .map(|r| fetch_latest_tag(r).unwrap_or_else(|_| "unreachable".to_string()))
+                    .unwrap_or_else(|| "-".to_string())
+            } else {
+                "-".to_string()
+            };
+            rows.push(ToolRow {
+                name: u.name,
+                source: "user",
+                status,
+                bin,
+                replaces: u.replaces.join(","),
+                latest,
+            });
+        }
+        let total = rows.len();
+        let ok = rows.iter().filter(|r| r.status == "ok").count();
+        let missing = total - ok;
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        let mut out = String::new();
+        ai::write_header(
+            &mut out,
+            "tools",
+            &[
+                ("total", total.to_string()),
+                ("ok", ok.to_string()),
+                ("missing", missing.to_string()),
+            ],
+        );
+        if total > 0 {
+            ai::write_section(
+                &mut out,
+                "tools",
+                shown,
+                total,
+                None,
+                &["name", "source", "status", "bin", "replaces", "latest"],
+            );
+            for r in rows.iter().take(shown) {
+                ai::write_row(
+                    &mut out,
+                    &[
+                        (&r.name, 24),
+                        (r.source, 0),
+                        (r.status, 0),
+                        (&r.bin, ai::PATH_CAP),
+                        (&r.replaces, 40),
+                        (&r.latest, 24),
+                    ],
+                );
+            }
+            ai::write_omitted(
+                &mut out,
+                total.saturating_sub(shown),
+                &format!("--top {total}"),
+            );
+        }
+        print!("{out}");
+        return ExitCode::SUCCESS;
     }
 
     let missed = cache_dir()

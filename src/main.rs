@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+
+mod ai;
 #[cfg(any(feature = "core", feature = "audit"))]
 mod config;
 mod plugins;
@@ -61,31 +64,31 @@ fn print_usage() {
 zing {} — zero-dependency Rust CLI for AI agent token efficiency & static audits
 
 USAGE:
-  zing map [--grep <substr>] [--range] [--slice] [-C <N>] [--max-bytes <N>] <file...>
+  zing map [--grep <substr>] [--range] [--slice] [-C <N>] [--max-bytes <N>] [--ai] [--top <N>] <file...>
   zing slice [--max-bytes <N>] [--context <N>] <file> <symbol...>
-  zing impact [--also <dir>...] [-C <N>] [--slice] [--max-hits <N>] [--max-bytes <N>] <symbol|route|table> [project_dir]
+  zing impact [--also <dir>...] [-C <N>] [--slice] [--max-hits <N>] [--max-bytes <N>] [--ai] [--top <N>] <symbol|route|table> [project_dir]
   zing batch [--max-bytes <N>] [--file <path>] [query1] [query2 ...]
   zing diff-context [--staged] [--rev <rev>] [--unified <N>] [--max-lines <N>] [project_dir] [-- <paths...>]
-  zing check [--max-bytes <N>] [--max-lines <N>] [--raw] <cmd1> [cmd2 ...]
-  zing verify [--diff | --all] [--raw] [--max-bytes <N>] [dir]
+  zing check [--max-bytes <N>] [--max-lines <N>] [--raw] [--ai] [--top <N>] <cmd1> [cmd2 ...]
+  zing verify [--diff | --all] [--raw] [--max-bytes <N>] [--ai] [--top <N>] [dir]
   zing wait <--tcp host:port | --http http://url> [--expect 200|2xx] [--timeout <sec>]
   zing offload [--local] [--dry-run] [--raw] [--cmd <shell>] [--pull <rel>] [--target <name>] [dir]
-  zing kb <index|search|tags|peek|get|refs|stale|status|harvest> [--builtin] [--config <file>] [args...]
-  zing libs <list|search|show|blueprint|sync|vendor|drift|check> [--config <file>] [args...]
-  zing snap [--hook] [--full] [--max-bytes <N>] [dir]
+  zing kb <index|search|tags|peek|get|refs|stale|status|harvest> [--builtin] [--config <file>] [--ai] [--top <N>] [args...]
+  zing libs <list|search|show|blueprint|sync|vendor|drift|check> [--config <file>] [--ai] [--top <N>] [args...]
+  zing snap [--hook] [--full] [--max-bytes <N>] [--ai] [--top <N>] [dir]
   zing statusline [--stack | --title] [--no-color] [--no-git]
   zing hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>
-  zing tools [--check]
+  zing tools [--check] [--ai] [--top <N>]
   zing update [--check | --apply]
   zing trace-digest [--list | --fleet [--days <N>]] [--top <N>] [--brain-dir <dir>] [conv_id_prefix | latest]
-  zing plugins [--json] [project_dir]
-  zing env-audit [--json] [--catalog <skills_dir>] [project_dir]
-  zing code-audit [--diff] [--stack <s1,s2>] [--severity warn|error] [--strict] [--all] [--json] [--write-baseline] [--no-baseline] [project_dir]
-  zing sql-lint [--dialect auto|mariadb|sqlite] [--strict] <file...>
-  zing skill-audit [--strict] [--telegraphic] [--public] [--blocklist <file>] [--check-git] [--diff <before.md>] [--verify-split <orig.md> <pub.md> <priv.md>] [--doctor [dir]] [dir_or_SKILL.md...]
-  zing sec-audit [--diff] [--probe-cmd <cmd>] [--guest-probe] [--strict] [--json] [project_dir]
+  zing plugins [--json | --ai] [--top <N>] [project_dir]
+  zing env-audit [--json | --ai] [--top <N>] [--catalog <skills_dir>] [project_dir]
+  zing code-audit [--diff] [--stack <s1,s2>] [--severity warn|error] [--strict] [--all] [--json | --ai] [--top <N>] [--write-baseline] [--no-baseline] [project_dir]
+  zing sql-lint [--dialect auto|mariadb|sqlite] [--strict] [--ai] [--top <N>] <file...>
+  zing skill-audit [--strict] [--telegraphic] [--public] [--blocklist <file>] [--check-git] [--diff <before.md>] [--verify-split <orig.md> <pub.md> <priv.md>] [--doctor [dir]] [--ai] [--top <N>] [dir_or_SKILL.md...]
+  zing sec-audit [--diff] [--probe-cmd <cmd>] [--guest-probe] [--strict] [--json | --ai] [--top <N>] [project_dir]
   zing php <registry|list|search|get|check> [args...]
-  zing flutter-audit [--diff] [--info] [--strict] [--all] [--top N] [--json] [--rules <file>] [dir_or_file...]
+  zing flutter-audit [--diff] [--info] [--strict] [--all] [--top N] [--json | --ai] [--rules <file>] [dir_or_file...]
 
 SUBCOMMANDS:
   map           Print compact symbol map (or --slice bodies) with line numbers for large files
@@ -124,9 +127,17 @@ SUBCOMMANDS:
     feature = "flutter"
 )))]
 fn feature_disabled(cmd: &str, feat: &str) -> ExitCode {
-    eprintln!(
-        "zing: subcommand '{cmd}' requires Cargo feature '{feat}' (rebuild with --features {feat})"
-    );
+    if env::args().any(|a| a == "--ai") {
+        ai::eprint_err(
+            cmd,
+            &format!("requires Cargo feature '{feat}'"),
+            Some(&format!("rebuild with --features {feat}")),
+        );
+    } else {
+        eprintln!(
+            "zing: subcommand '{cmd}' requires Cargo feature '{feat}' (rebuild with --features {feat})"
+        );
+    }
     ExitCode::from(2)
 }
 
@@ -388,8 +399,16 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         other => {
-            eprintln!("zing: unknown subcommand '{other}'");
-            print_usage();
+            if ai::has_ai_flag(&args[1..]) {
+                ai::eprint_err(
+                    "",
+                    &format!("unknown subcommand '{other}'"),
+                    Some("run 'zing --help'"),
+                );
+            } else {
+                eprintln!("zing: unknown subcommand '{other}'");
+                print_usage();
+            }
             ExitCode::from(2)
         }
     }

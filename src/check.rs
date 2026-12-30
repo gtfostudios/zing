@@ -1,6 +1,7 @@
 // Parallel lint/test gate runner with zero-dep semantic output folding (strips ANSI/spinners,
 // collapses passing test suites & build progress, and deduplicates repeated diagnostics).
 
+use crate::ai;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -21,9 +22,20 @@ struct CheckResult {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    run_named(args, "check", &[])
+}
+
+pub(crate) fn run_named(
+    args: &[String],
+    ai_cmd: &str,
+    extra_scalars: &[(&str, String)],
+) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
     let mut max_bytes = DEFAULT_MAX_BYTES;
     let mut max_lines = DEFAULT_MAX_LINES;
     let mut raw_mode = false;
+    let mut as_ai = false;
+    let mut top: Option<usize> = None;
     let mut cmds: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -34,7 +46,11 @@ pub fn run(args: &[String]) -> ExitCode {
                 if let Some(val) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     max_bytes = val.max(256);
                 } else {
-                    eprintln!("zing check: --max-bytes requires an integer");
+                    if ai_early {
+                        ai::eprint_err(ai_cmd, "--max-bytes requires an integer", None);
+                    } else {
+                        eprintln!("zing {ai_cmd}: --max-bytes requires an integer");
+                    }
                     return ExitCode::from(2);
                 }
             }
@@ -43,14 +59,33 @@ pub fn run(args: &[String]) -> ExitCode {
                 if let Some(val) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     max_lines = val.max(5);
                 } else {
-                    eprintln!("zing check: --max-lines requires an integer");
+                    if ai_early {
+                        ai::eprint_err(ai_cmd, "--max-lines requires an integer", None);
+                    } else {
+                        eprintln!("zing {ai_cmd}: --max-lines requires an integer");
+                    }
                     return ExitCode::from(2);
                 }
             }
             "--raw" => raw_mode = true,
+            "--ai" => as_ai = true,
+            "--top" => {
+                i += 1;
+                match ai::parse_top(args.get(i)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => {
+                        if ai_early {
+                            ai::eprint_err(ai_cmd, msg, None);
+                        } else {
+                            eprintln!("zing {ai_cmd}: {msg}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: zing check [--max-bytes <N>] [--max-lines <N>] [--raw] <cmd1> [cmd2 ...]"
+                    "Usage: zing check [--max-bytes <N>] [--max-lines <N>] [--raw] [--ai] [--top <N>] <cmd1> [cmd2 ...]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -60,11 +95,20 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 
     if cmds.is_empty() {
-        eprintln!("zing check: specify at least one command");
+        if ai_early {
+            ai::eprint_err(
+                ai_cmd,
+                "specify at least one command",
+                Some("zing check --ai \"<cmd>\""),
+            );
+        } else {
+            eprintln!("zing check: specify at least one command");
+        }
         return ExitCode::from(2);
     }
 
     // 1. Spawn all verification commands concurrently
+    let wall_t0 = Instant::now();
     let handles: Vec<_> = cmds
         .into_iter()
         .map(|cmd| {
@@ -113,23 +157,47 @@ pub fn run(args: &[String]) -> ExitCode {
         })
         .collect();
 
-    // 2. Join threads in deterministic command order and fold noisy diagnostics
-    let mut out = String::new();
-    let mut failed = false;
-
+    // 2. Join threads in deterministic command order
+    let mut results: Vec<CheckResult> = Vec::with_capacity(handles.len());
     for h in handles {
-        let r = match h.join() {
-            Ok(r) => r,
-            Err(_) => {
-                failed = true;
-                out.push_str("FAIL (thread panic)\n");
-                continue;
-            }
+        match h.join() {
+            Ok(r) => results.push(r),
+            Err(_) => results.push(CheckResult {
+                cmd: "<panic>".to_string(),
+                ok: false,
+                code: -1,
+                ms: 0,
+                detail: "thread panic".to_string(),
+            }),
+        }
+    }
+    let wall_ms = wall_t0.elapsed().as_millis();
+    let failed = results.iter().any(|r| !r.ok);
+
+    if as_ai {
+        let out = render_ai_checks(
+            ai_cmd,
+            extra_scalars,
+            &results,
+            wall_ms,
+            raw_mode,
+            max_lines,
+            top,
+        );
+        print!("{out}");
+        return if failed {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
         };
+    }
+
+    // 3. Human folded output
+    let mut out = String::new();
+    for r in &results {
         if r.ok {
             out.push_str(&format!("PASS ({}ms) {}\n", r.ms, r.cmd));
         } else {
-            failed = true;
             out.push_str(&format!("FAIL [{}] ({}ms) {}\n", r.code, r.ms, r.cmd));
             if !r.detail.is_empty() {
                 let formatted = if raw_mode {
@@ -150,7 +218,7 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     }
 
-    // 3. Enforce hard UTF-8 byte ceiling across total output using empirically validated 50/50 head+tail split
+    // 4. Enforce hard UTF-8 byte ceiling across total output using empirically validated 50/50 head+tail split
     if out.len() > max_bytes {
         let spill = env::temp_dir().join(format!("zing-check-{}.log", std::process::id()));
         let spill_ref = fs::write(&spill, &out).ok().map(|()| spill.as_path());
@@ -163,6 +231,103 @@ pub fn run(args: &[String]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn render_ai_checks(
+    ai_cmd: &str,
+    extra_scalars: &[(&str, String)],
+    results: &[CheckResult],
+    wall_ms: u128,
+    raw_mode: bool,
+    max_lines: usize,
+    top: Option<usize>,
+) -> String {
+    let total = results.len();
+    let pass = results.iter().filter(|r| r.ok).count();
+    let fail = total - pass;
+    let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+
+    let mut scalars: Vec<(&str, String)> = extra_scalars.to_vec();
+    scalars.push(("total", total.to_string()));
+    scalars.push(("pass", pass.to_string()));
+    scalars.push(("fail", fail.to_string()));
+    scalars.push(("ms", wall_ms.to_string()));
+
+    let mut out = String::with_capacity(128 + shown * 96);
+    ai::write_header(&mut out, ai_cmd, &scalars);
+
+    let mut err_lines: Vec<(&str, String)> = Vec::new();
+    if total > 0 {
+        ai::write_section(
+            &mut out,
+            "checks",
+            shown,
+            total,
+            None,
+            &["status", "code", "ms", "cmd", "detail"],
+        );
+        for r in results.iter().take(shown) {
+            let folded = if r.ok || r.detail.is_empty() {
+                String::new()
+            } else if raw_mode {
+                r.detail
+                    .lines()
+                    .take(max_lines)
+                    .map(strip_ansi_and_cr)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                fold_diagnostic_output(&r.detail, max_lines)
+            };
+            let first_line = folded.lines().next().unwrap_or("");
+            if !r.ok {
+                for line in folded.lines().filter(|l| !l.trim().is_empty()) {
+                    err_lines.push((&r.cmd, line.to_string()));
+                }
+            }
+            let status = if r.ok { "pass" } else { "fail" };
+            let code_s = r.code.to_string();
+            let ms_s = r.ms.to_string();
+            ai::write_row(
+                &mut out,
+                &[
+                    (status, 0),
+                    (&code_s, 0),
+                    (&ms_s, 0),
+                    (&r.cmd, ai::CMD_CAP),
+                    (first_line, ai::TEXT_CAP),
+                ],
+            );
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+
+    if !err_lines.is_empty() {
+        let total_errs = err_lines.len();
+        let shown_errs = ai::effective_limit(top, ai::DEFAULT_TOP, total_errs);
+        ai::write_section(
+            &mut out,
+            "errors",
+            shown_errs,
+            total_errs,
+            None,
+            &["cmd", "msg"],
+        );
+        for (cmd, msg) in err_lines.iter().take(shown_errs) {
+            ai::write_row(&mut out, &[(cmd, ai::CMD_CAP), (msg, ai::TEXT_CAP)]);
+        }
+        ai::write_omitted(
+            &mut out,
+            total_errs.saturating_sub(shown_errs),
+            &format!("--top {total_errs} | --raw"),
+        );
+    }
+
+    out
 }
 
 /// Truncate UTF-8 text keeping `head_pct` at the start and the remainder at the end.
@@ -485,5 +650,37 @@ assertion `left == right` failed
         assert!(trunc.contains("HEADER_LINE_0"));
         assert!(trunc.contains("error[E0308]: final root cause at src/main.rs:99:5"));
         assert!(trunc.contains("zing-check-trunc-test.log"));
+    }
+
+    #[test]
+    fn render_ai_checks_strips_ansi_and_emits_omission_receipt() {
+        let results = vec![
+            CheckResult {
+                cmd: "cargo test".to_string(),
+                ok: true,
+                code: 0,
+                ms: 42,
+                detail: String::new(),
+            },
+            CheckResult {
+                cmd: "cargo clippy".to_string(),
+                ok: false,
+                code: 101,
+                ms: 88,
+                detail: "\x1b[31merror\x1b[0m: unused\tvar\nline two".to_string(),
+            },
+        ];
+        let out = render_ai_checks("check", &[], &results, 90, false, 10, Some(1));
+        assert!(!out.contains('\x1b'));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "@zing cmd=check total=2 pass=1 fail=1 ms=90");
+        assert_eq!(lines[1], "#checks[1/2]\tstatus\tcode\tms\tcmd\tdetail");
+        assert_eq!(lines[2], "pass\t0\t42\tcargo test\t-");
+        assert_eq!(lines[3], "> omitted=1 next=\"--top 2\"");
+
+        let full = render_ai_checks("check", &[], &results, 90, false, 10, Some(0));
+        assert!(full.contains("#checks[2/2]\tstatus\tcode\tms\tcmd\tdetail"));
+        assert!(full.contains("fail\t101\t88\tcargo clippy\terror: unused var"));
+        assert!(full.contains("#errors[2/2]\tcmd\tmsg"));
     }
 }

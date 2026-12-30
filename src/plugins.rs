@@ -5,6 +5,7 @@
 //! `~/.gemini/antigravity-cli/`, and built-ins) using pure Rust `std` so `zing` never
 //! installs duplicate skills, shadows active plugins, or double-injects `SessionStart` hooks.
 
+use crate::ai;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -660,25 +661,61 @@ fn extract_mcp_server_names(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// CLI entrypoint for `zing plugins [--json] [project_dir]`.
+/// CLI entrypoint for `zing plugins [--json | --ai] [--top <N>] [project_dir]`.
 pub fn run(args: &[String]) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
     let mut as_json = false;
+    let mut as_ai = false;
+    let mut top: Option<usize> = None;
     let mut target: Option<PathBuf> = None;
-    for arg in args {
-        match arg.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--json" => as_json = true,
+            "--ai" => as_ai = true,
+            "--top" => {
+                i += 1;
+                match ai::parse_top(args.get(i)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => {
+                        if ai_early {
+                            ai::eprint_err("plugins", msg, None);
+                        } else {
+                            eprintln!("zing plugins: {msg}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "-h" | "--help" => {
-                eprintln!("Usage: zing plugins [--json] [project_dir]");
+                eprintln!("Usage: zing plugins [--json | --ai] [--top <N>] [project_dir]");
                 return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                if ai_early {
+                    ai::eprint_err(
+                        "plugins",
+                        &format!("unknown option '{other}'"),
+                        Some("run 'zing plugins --help'"),
+                    );
+                } else {
+                    eprintln!("zing plugins: unknown option '{other}'");
+                }
+                return ExitCode::from(2);
             }
             other => target = Some(PathBuf::from(other)),
         }
+        i += 1;
     }
     let root = target
         .or_else(|| env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     let inv = discover_inventory(&root);
 
+    if as_ai {
+        print!("{}", render_ai_plugins(&inv, top));
+        return ExitCode::SUCCESS;
+    }
     if as_json {
         print_json(&root, &inv);
         return ExitCode::SUCCESS;
@@ -836,6 +873,110 @@ fn print_json(root: &Path, inv: &PluginInventory) {
     println!("]}}");
 }
 
+fn render_ai_plugins(inv: &PluginInventory, top: Option<usize>) -> String {
+    let mut warns: Vec<(&str, String)> = Vec::new();
+    if inv.session_start_hooks.len() > 1 {
+        warns.push((
+            "hook",
+            format!(
+                "{} SessionStart hooks active (double-inject risk)",
+                inv.session_start_hooks.len()
+            ),
+        ));
+    }
+    for w in inv.mcp_runtime_warnings() {
+        warns.push(("mcp", w));
+    }
+
+    let mut out = String::new();
+    ai::write_header(
+        &mut out,
+        "plugins",
+        &[
+            ("plugins", inv.plugins.len().to_string()),
+            ("skills", inv.skills.len().to_string()),
+            ("mcps", inv.mcp_servers.len().to_string()),
+            ("mcp_est_tok", inv.estimated_mcp_budget_tokens().to_string()),
+            ("hooks", inv.session_start_hooks.len().to_string()),
+            ("collisions", inv.duplicate_skills.len().to_string()),
+            ("warns", warns.len().to_string()),
+        ],
+    );
+
+    if !inv.plugins.is_empty() {
+        let total = inv.plugins.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        ai::write_section(
+            &mut out,
+            "plugins",
+            shown,
+            total,
+            None,
+            &["id", "layer", "skills", "mcps", "domains", "path"],
+        );
+        for p in inv.plugins.iter().take(shown) {
+            let sk = p.skills.len().to_string();
+            let mc = p.mcp_servers.len().to_string();
+            let doms = p.domains.iter().cloned().collect::<Vec<_>>().join(",");
+            let path_s = p.path.display().to_string();
+            ai::write_row(
+                &mut out,
+                &[
+                    (&p.id, 32),
+                    (&p.layer, 20),
+                    (&sk, 0),
+                    (&mc, 0),
+                    (&doms, 48),
+                    (&path_s, ai::PATH_CAP),
+                ],
+            );
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+
+    if !inv.duplicate_skills.is_empty() {
+        let total = inv.duplicate_skills.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        ai::write_section(
+            &mut out,
+            "collisions",
+            shown,
+            total,
+            None,
+            &["skill", "origins"],
+        );
+        for (name, origins) in inv.duplicate_skills.iter().take(shown) {
+            let joined = origins.join(" vs ");
+            ai::write_row(&mut out, &[(name, 40), (&joined, ai::TEXT_CAP)]);
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+
+    if !warns.is_empty() {
+        let total = warns.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        ai::write_section(&mut out, "warnings", shown, total, None, &["kind", "msg"]);
+        for (kind, msg) in warns.iter().take(shown) {
+            ai::write_row(&mut out, &[(kind, 16), (msg, ai::TEXT_CAP)]);
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,5 +1013,8 @@ mod tests {
         assert_eq!(warns.len(), 1);
         assert!(warns[0].contains("github"));
         assert!(inv.mcp_runtime_warnings_with(true).is_empty());
+
+        let ai_out = render_ai_plugins(&inv, None);
+        assert!(ai_out.starts_with("@zing cmd=plugins plugins=0 skills=0 mcps=3 "));
     }
 }

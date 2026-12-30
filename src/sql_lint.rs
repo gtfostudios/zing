@@ -1,3 +1,4 @@
+use crate::ai;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
@@ -23,8 +24,11 @@ struct Finding {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
     let mut dialect = Dialect::Auto;
     let mut strict = false;
+    let mut as_ai = false;
+    let mut top: Option<usize> = None;
     let mut files: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -37,15 +41,38 @@ pub fn run(args: &[String]) -> ExitCode {
                     Some("mariadb" | "mysql") => dialect = Dialect::MariaDb,
                     Some("sqlite" | "room") => dialect = Dialect::Sqlite,
                     _ => {
-                        eprintln!("zing sql-lint: --dialect must be auto, mariadb, or sqlite");
+                        if ai_early {
+                            ai::eprint_err(
+                                "sql-lint",
+                                "--dialect must be auto, mariadb, or sqlite",
+                                None,
+                            );
+                        } else {
+                            eprintln!("zing sql-lint: --dialect must be auto, mariadb, or sqlite");
+                        }
                         return ExitCode::from(2);
                     }
                 }
             }
             "--strict" => strict = true,
+            "--ai" => as_ai = true,
+            "--top" => {
+                i += 1;
+                match ai::parse_top(args.get(i)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => {
+                        if ai_early {
+                            ai::eprint_err("sql-lint", msg, None);
+                        } else {
+                            eprintln!("zing sql-lint: {msg}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: zing sql-lint [--dialect auto|mariadb|sqlite] [--strict] <file...>"
+                    "Usage: zing sql-lint [--dialect auto|mariadb|sqlite] [--strict] [--ai] [--top <N>] <file...>"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -55,8 +82,79 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 
     if files.is_empty() {
-        eprintln!("zing sql-lint: specify at least one .sql or migration file");
+        if ai_early {
+            ai::eprint_err(
+                "sql-lint",
+                "specify at least one .sql or migration file",
+                Some("zing sql-lint --ai <file.sql>"),
+            );
+        } else {
+            eprintln!("zing sql-lint: specify at least one .sql or migration file");
+        }
         return ExitCode::from(2);
+    }
+
+    if as_ai {
+        let mut pass_files = 0usize;
+        let mut fail_files = 0usize;
+        let mut total_errors = 0usize;
+        let mut total_warns = 0usize;
+        let mut all_rows: Vec<(String, usize, &'static str, String)> = Vec::new();
+
+        for file in &files {
+            let path = Path::new(file);
+            let content = match fs::read_to_string(path) {
+                Ok(c) => c,
+                Err(e) => {
+                    fail_files += 1;
+                    total_errors += 1;
+                    all_rows.push((file.clone(), 0, "error", format!("read failed: {e}")));
+                    continue;
+                }
+            };
+            let resolved = resolve_dialect(dialect, path, &content);
+            let findings = lint_sql(&content, resolved);
+            let errors = findings
+                .iter()
+                .filter(|f| f.severity == Severity::Error)
+                .count();
+            let warns = findings
+                .iter()
+                .filter(|f| f.severity == Severity::Warn)
+                .count();
+            total_errors += errors;
+            total_warns += warns;
+            if errors > 0 || (strict && warns > 0) {
+                fail_files += 1;
+            } else {
+                pass_files += 1;
+            }
+            for f in findings {
+                let sev = match f.severity {
+                    Severity::Error => "error",
+                    Severity::Warn => "warn",
+                };
+                all_rows.push((file.clone(), f.line, sev, f.message));
+            }
+        }
+
+        print!(
+            "{}",
+            render_sql_lint_ai(
+                files.len(),
+                pass_files,
+                fail_files,
+                total_errors,
+                total_warns,
+                &all_rows,
+                top,
+            )
+        );
+        return if fail_files > 0 {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
     }
 
     let mut any_fail = false;
@@ -107,6 +205,59 @@ pub fn run(args: &[String]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn render_sql_lint_ai(
+    files: usize,
+    pass: usize,
+    fail: usize,
+    errors: usize,
+    warns: usize,
+    rows: &[(String, usize, &'static str, String)],
+    top: Option<usize>,
+) -> String {
+    let total = rows.len();
+    let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+    let mut out = String::with_capacity(128 + shown * 96);
+    ai::write_header(
+        &mut out,
+        "sql-lint",
+        &[
+            ("files", files.to_string()),
+            ("pass", pass.to_string()),
+            ("fail", fail.to_string()),
+            ("errors", errors.to_string()),
+            ("warns", warns.to_string()),
+        ],
+    );
+    if total > 0 {
+        ai::write_section(
+            &mut out,
+            "findings",
+            shown,
+            total,
+            None,
+            &["file", "line", "sev", "msg"],
+        );
+        for (file, line, sev, msg) in rows.iter().take(shown) {
+            let line_s = line.to_string();
+            ai::write_row(
+                &mut out,
+                &[
+                    (file, ai::PATH_CAP),
+                    (&line_s, 0),
+                    (sev, 0),
+                    (msg, ai::TEXT_CAP),
+                ],
+            );
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+    out
 }
 
 fn resolve_dialect(requested: Dialect, path: &Path, content: &str) -> Dialect {
@@ -644,5 +795,41 @@ CREATE INDEX idx_local_cache_key ON local_cache (cache_key);
 "#;
         let findings = lint_sql(sql, Dialect::Sqlite);
         assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    }
+
+    #[test]
+    fn sql_lint_ai_emits_tsv_omission_and_clean_receipt() {
+        let clean = render_sql_lint_ai(1, 1, 0, 0, 0, &[], None);
+        assert_eq!(
+            clean.trim(),
+            "@zing cmd=sql-lint files=1 pass=1 fail=0 errors=0 warns=0"
+        );
+
+        let rows = vec![
+            (
+                "migrations/001.sql".to_string(),
+                4,
+                "error",
+                "use DECIMAL\tnot DOUBLE".to_string(),
+            ),
+            (
+                "migrations/001.sql".to_string(),
+                8,
+                "warn",
+                "missing InnoDB".to_string(),
+            ),
+        ];
+        let out = render_sql_lint_ai(1, 0, 1, 1, 1, &rows, Some(1));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[0],
+            "@zing cmd=sql-lint files=1 pass=0 fail=1 errors=1 warns=1"
+        );
+        assert_eq!(lines[1], "#findings[1/2]\tfile\tline\tsev\tmsg");
+        assert_eq!(
+            lines[2],
+            "migrations/001.sql\t4\terror\tuse DECIMAL not DOUBLE"
+        );
+        assert_eq!(lines[3], "> omitted=1 next=\"--top 2\"");
     }
 }

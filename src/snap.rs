@@ -4,6 +4,7 @@
 //! full mode). In `--hook` micro-pulse mode, emits `{}` (0 model tokens) when clean or non-git,
 //! and a single ~25-token line only when uncommitted changes exist (unless `--full` is passed).
 
+use crate::ai;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -15,8 +16,11 @@ use std::thread;
 const DEFAULT_MAX_BYTES: usize = 1400;
 
 pub fn run(args: &[String]) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
     let mut hook_mode = false;
     let mut full_mode = false;
+    let mut as_ai = false;
+    let mut top: Option<usize> = None;
     let mut max_bytes = DEFAULT_MAX_BYTES;
     let mut dir_arg: Option<String> = None;
 
@@ -25,6 +29,21 @@ pub fn run(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--hook" => hook_mode = true,
             "--full" => full_mode = true,
+            "--ai" => as_ai = true,
+            "--top" => {
+                i += 1;
+                match ai::parse_top(args.get(i)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => {
+                        if ai_early {
+                            ai::eprint_err("snap", msg, None);
+                        } else {
+                            eprintln!("zing snap: {msg}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--max-bytes" => {
                 i += 1;
                 if let Some(val) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
@@ -32,8 +51,17 @@ pub fn run(args: &[String]) -> ExitCode {
                 }
             }
             "-h" | "--help" => {
-                eprintln!("Usage: zing snap [--hook] [--full] [--max-bytes <N>] [dir]");
+                eprintln!(
+                    "Usage: zing snap [--hook] [--full] [--max-bytes <N>] [--ai] [--top <N>] [dir]"
+                );
                 return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                if ai_early {
+                    ai::eprint_err("snap", &format!("unknown option '{other}'"), None);
+                    return ExitCode::from(2);
+                }
+                dir_arg = Some(other.to_string());
             }
             other => dir_arg = Some(other.to_string()),
         }
@@ -49,6 +77,11 @@ pub fn run(args: &[String]) -> ExitCode {
     } else {
         env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     };
+
+    if as_ai && !hook_mode {
+        print!("{}", build_ai_snapshot(&workspace, top));
+        return ExitCode::SUCCESS;
+    }
 
     if hook_mode && !full_mode {
         let pulse = build_hook_micro_pulse(&workspace);
@@ -247,6 +280,93 @@ pub(crate) fn build_hook_micro_pulse(dir: &Path) -> String {
     )
 }
 
+fn build_ai_snapshot(dir: &Path, top: Option<usize>) -> String {
+    let Some(status_raw) = run_git(dir, &["status", "--porcelain=v2", "--branch"]) else {
+        let mut out = String::new();
+        ai::write_header(
+            &mut out,
+            "snap",
+            &[("git", "no".to_string()), ("dirty", "0".to_string())],
+        );
+        return out;
+    };
+
+    let mut branch = "HEAD".to_string();
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
+    let mut staged = 0usize;
+    let mut unstaged = 0usize;
+    let mut untracked = 0usize;
+    let mut dirty_rows: Vec<(&'static str, String)> = Vec::new();
+
+    for line in status_raw.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.head ") {
+            branch = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            for tok in rest.split_whitespace() {
+                if let Some(a) = tok.strip_prefix('+') {
+                    ahead = a.parse().unwrap_or(0);
+                } else if let Some(b) = tok.strip_prefix('-') {
+                    behind = b.parse().unwrap_or(0);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("? ") {
+            untracked += 1;
+            dirty_rows.push(("untracked", rest.trim().to_string()));
+        } else if line.starts_with("1 ") || line.starts_with("2 ") || line.starts_with("u ") {
+            let xy = line.split_whitespace().nth(1).unwrap_or("..");
+            let x = xy.as_bytes().first().copied().unwrap_or(b'.');
+            let y = xy.as_bytes().get(1).copied().unwrap_or(b'.');
+            if x != b'.' {
+                staged += 1;
+            }
+            if y != b'.' {
+                unstaged += 1;
+            }
+            let st = match (x != b'.', y != b'.') {
+                (true, true) => "both",
+                (true, false) => "staged",
+                _ => "unstaged",
+            };
+            let mut path = line.rsplit(' ').next().unwrap_or("");
+            if let Some((_, new_p)) = path.split_once('\t') {
+                path = new_p;
+            }
+            dirty_rows.push((st, path.trim().to_string()));
+        }
+    }
+
+    let total = dirty_rows.len();
+    let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+    let mut out = String::new();
+    ai::write_header(
+        &mut out,
+        "snap",
+        &[
+            ("git", "yes".to_string()),
+            ("branch", branch),
+            ("ahead", ahead.to_string()),
+            ("behind", behind.to_string()),
+            ("dirty", total.to_string()),
+            ("staged", staged.to_string()),
+            ("unstaged", unstaged.to_string()),
+            ("untracked", untracked.to_string()),
+        ],
+    );
+    if total > 0 {
+        ai::write_section(&mut out, "dirty", shown, total, None, &["st", "path"]);
+        for (st, path) in dirty_rows.iter().take(shown) {
+            ai::write_row(&mut out, &[(st, 0), (path, ai::PATH_CAP)]);
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+    out
+}
+
 fn build_snapshot(dir: &Path, max_bytes: usize) -> String {
     let mut out = String::new();
     out.push_str(&format!("[zing snap] {}\n", dir.display()));
@@ -409,6 +529,34 @@ mod tests {
         let pulse = build_hook_micro_pulse(&tmp);
         assert!(pulse.contains("main"));
         assert!(pulse.contains("1 dirty: dirty.rs:1"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn snap_ai_emits_non_git_clean_and_dirty_receipts() {
+        let tmp = env::temp_dir().join("zing-snap-ai-test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let non_git = build_ai_snapshot(&tmp, None);
+        assert_eq!(non_git.trim(), "@zing cmd=snap git=no dirty=0");
+
+        let _ = Command::new("git")
+            .args(["-C", tmp.to_str().unwrap(), "init", "-q", "-b", "main"])
+            .status();
+        let clean = build_ai_snapshot(&tmp, None);
+        assert_eq!(
+            clean.trim(),
+            "@zing cmd=snap git=yes branch=main ahead=0 behind=0 dirty=0 staged=0 unstaged=0 untracked=0"
+        );
+
+        fs::write(tmp.join("a.rs"), "fn a() {}\n").unwrap();
+        fs::write(tmp.join("b.rs"), "fn b() {}\n").unwrap();
+        let dirty = build_ai_snapshot(&tmp, Some(1));
+        assert!(dirty.contains("dirty=2"));
+        assert!(dirty.contains("#dirty[1/2]\tst\tpath\n"));
+        assert!(dirty.contains("> omitted=1 next=\"--top 2\"\n"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

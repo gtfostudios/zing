@@ -2,6 +2,7 @@
 // Fans out read-only secret, dependency/CVE, RustSec, and optional repo-configured
 // route/auth probe checks in parallel using only Rust `std`.
 
+use crate::ai;
 use crate::config::load_project_config;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -44,23 +45,38 @@ struct Options {
     guest_probe: bool,
     strict: bool,
     json: bool,
+    ai: bool,
+    top: Option<usize>,
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
     let opts = match parse_args(args) {
         Ok(Some(o)) => o,
         Ok(None) => return ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("zing sec-audit: {msg}");
+            if ai_early {
+                ai::eprint_err("sec-audit", &msg, None);
+            } else {
+                eprintln!("zing sec-audit: {msg}");
+            }
             return ExitCode::from(2);
         }
     };
 
     if !opts.dir.is_dir() {
-        eprintln!(
-            "zing sec-audit: directory not found: {}",
-            opts.dir.display()
-        );
+        if opts.ai {
+            ai::eprint_err(
+                "sec-audit",
+                &format!("directory not found: {}", opts.dir.display()),
+                None,
+            );
+        } else {
+            eprintln!(
+                "zing sec-audit: directory not found: {}",
+                opts.dir.display()
+            );
+        }
         return ExitCode::from(2);
     }
 
@@ -120,8 +136,13 @@ pub fn run(args: &[String]) -> ExitCode {
     let passes = results.iter().filter(|r| r.status == Status::Pass).count();
     let skips = results.iter().filter(|r| r.status == Status::Skip).count();
 
-    // 2. Emit compact report (human or JSON).
-    if opts.json {
+    // 2. Emit compact report (AI, JSON, or human).
+    if opts.ai {
+        print!(
+            "{}",
+            render_ai_report(opts.diff, total_ms, passes, warns, fails, skips, &results, opts.top)
+        );
+    } else if opts.json {
         print_json(&opts.dir, total_ms, passes, warns, fails, skips, &results);
     } else {
         println!(
@@ -159,6 +180,8 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     let mut guest_probe = false;
     let mut strict = false;
     let mut json = false;
+    let mut ai_mode = false;
+    let mut top: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -176,9 +199,14 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
             "--no-telemetry" => {}
             "--strict" => strict = true,
             "--json" => json = true,
+            "--ai" => ai_mode = true,
+            "--top" => {
+                i += 1;
+                top = Some(ai::parse_top(args.get(i)).map_err(str::to_string)?);
+            }
             "-h" | "--help" | "help" => {
                 eprintln!(
-                    "Usage: zing sec-audit [--diff] [--probe-cmd <cmd>] [--guest-probe] [--strict] [--json] [project_dir]"
+                    "Usage: zing sec-audit [--diff] [--probe-cmd <cmd>] [--guest-probe] [--strict] [--json | --ai] [--top <N>] [project_dir]"
                 );
                 return Ok(None);
             }
@@ -200,6 +228,8 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
         guest_probe,
         strict,
         json,
+        ai: ai_mode,
+        top,
     }))
 }
 
@@ -657,4 +687,109 @@ fn print_json(
         print!("]}}");
     }
     println!("]}}");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_ai_report(
+    diff: bool,
+    total_ms: u128,
+    passes: usize,
+    warns: usize,
+    fails: usize,
+    skips: usize,
+    results: &[CheckResult],
+    top: Option<usize>,
+) -> String {
+    let mut out = String::new();
+    ai::write_header(
+        &mut out,
+        "sec-audit",
+        &[
+            ("mode", if diff { "diff" } else { "workspace" }.to_string()),
+            ("pass", passes.to_string()),
+            ("warn", warns.to_string()),
+            ("fail", fails.to_string()),
+            ("skip", skips.to_string()),
+            ("ms", total_ms.to_string()),
+        ],
+    );
+    if !results.is_empty() {
+        let total = results.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        ai::write_section(
+            &mut out,
+            "checks",
+            shown,
+            total,
+            None,
+            &["id", "status", "ms", "summary"],
+        );
+        for r in results.iter().take(shown) {
+            let st = r.status.as_str().to_ascii_lowercase();
+            let ms_s = r.duration_ms.to_string();
+            ai::write_row(
+                &mut out,
+                &[(r.id, 24), (&st, 0), (&ms_s, 0), (&r.summary, ai::TEXT_CAP)],
+            );
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+
+    let details: Vec<(&str, &str)> = results
+        .iter()
+        .flat_map(|r| r.details.iter().map(move |d| (r.id, d.as_str())))
+        .collect();
+    if !details.is_empty() {
+        let total = details.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        ai::write_section(&mut out, "details", shown, total, None, &["id", "detail"]);
+        for &(id, det) in details.iter().take(shown) {
+            ai::write_row(&mut out, &[(id, 24), (det, ai::TEXT_CAP)]);
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sec_audit_ai_report_emits_checks_and_details_tsv() {
+        let results = vec![
+            CheckResult {
+                id: "secrets",
+                label: "secrets",
+                status: Status::Pass,
+                duration_ms: 12,
+                summary: "0 leaks".into(),
+                details: vec![],
+            },
+            CheckResult {
+                id: "deps_osv",
+                label: "deps (osv)",
+                status: Status::Fail,
+                duration_ms: 40,
+                summary: "2 advisories".into(),
+                details: vec!["CVE-2026-0001\tin pkg".into(), "CVE-2026-0002".into()],
+            },
+        ];
+        let out = render_ai_report(true, 45, 1, 0, 1, 0, &results, Some(1));
+        assert!(
+            out.starts_with("@zing cmd=sec-audit mode=diff pass=1 warn=0 fail=1 skip=0 ms=45\n")
+        );
+        assert!(out.contains("#checks[1/2]\tid\tstatus\tms\tsummary\n"));
+        assert!(out.contains("secrets\tpass\t12\t0 leaks\n"));
+        assert!(out.contains("#details[1/2]\tid\tdetail\n"));
+        assert!(out.contains("deps_osv\tCVE-2026-0001 in pkg\n"));
+    }
 }

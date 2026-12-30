@@ -2,6 +2,7 @@
 // Static Flutter/Dart UI, responsive layout, and custom rule-file auditor (`zing flutter-audit`).
 // `// ui-audit: ignore <RULE_ID> — <reason>` override governance and optional JSON output.
 
+use crate::ai;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,12 +59,15 @@ struct Finding {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
     let mut targets: Vec<PathBuf> = Vec::new();
     let mut include_info = false;
     let mut strict = false;
     let mut as_json = false;
+    let mut as_ai = false;
     let mut diff_only = false;
     let mut max_per_rule: usize = 5;
+    let mut ai_top: Option<usize> = None;
     let mut show_all = false;
 
     // 1. Parse CLI flags
@@ -77,14 +81,26 @@ pub fn run(args: &[String]) -> ExitCode {
             "--info" => include_info = true,
             "--strict" => strict = true,
             "--json" => as_json = true,
+            "--ai" => as_ai = true,
             "--diff" => diff_only = true,
             "--all" => show_all = true,
             "--top" => {
                 i += 1;
                 if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
-                    max_per_rule = v.max(1);
+                    ai_top = Some(v);
+                    if v > 0 {
+                        max_per_rule = v;
+                    }
                 } else {
-                    eprintln!("zing flutter-audit: --top requires a positive integer");
+                    if ai_early {
+                        ai::eprint_err(
+                            "flutter-audit",
+                            "--top requires a non-negative integer (0 = all)",
+                            None,
+                        );
+                    } else {
+                        eprintln!("zing flutter-audit: --top requires a positive integer");
+                    }
                     return ExitCode::from(2);
                 }
             }
@@ -93,16 +109,36 @@ pub fn run(args: &[String]) -> ExitCode {
                 i += 1;
                 if let Some(p) = args.get(i) {
                     if !Path::new(p).exists() {
-                        eprintln!("zing flutter-audit: rules file not found: {p}");
+                        if ai_early {
+                            ai::eprint_err(
+                                "flutter-audit",
+                                &format!("rules file not found: {p}"),
+                                None,
+                            );
+                        } else {
+                            eprintln!("zing flutter-audit: rules file not found: {p}");
+                        }
                         return ExitCode::from(2);
                     }
                 } else {
-                    eprintln!("zing flutter-audit: --rules requires a path");
+                    if ai_early {
+                        ai::eprint_err("flutter-audit", "--rules requires a path", None);
+                    } else {
+                        eprintln!("zing flutter-audit: --rules requires a path");
+                    }
                     return ExitCode::from(2);
                 }
             }
             other if other.starts_with('-') => {
-                eprintln!("zing flutter-audit: unknown flag '{other}'");
+                if ai_early {
+                    ai::eprint_err(
+                        "flutter-audit",
+                        &format!("unknown flag '{other}'"),
+                        Some("run 'zing flutter-audit --help'"),
+                    );
+                } else {
+                    eprintln!("zing flutter-audit: unknown flag '{other}'");
+                }
                 return ExitCode::from(2);
             }
             path => targets.push(PathBuf::from(path)),
@@ -181,8 +217,27 @@ pub fn run(args: &[String]) -> ExitCode {
         .filter(|f| f.severity == Severity::Info)
         .count();
 
-    // 4. Emit compact scorecard or JSON
-    if as_json {
+    // 4. Emit AI-compact, JSON, or text scorecard
+    if as_ai {
+        let effective_top = if show_all && ai_top.is_none() {
+            Some(0)
+        } else {
+            ai_top
+        };
+        print!(
+            "{}",
+            render_ai_flutter(
+                files.len(),
+                elapsed_ms,
+                errors,
+                warns,
+                infos,
+                active_overrides,
+                &findings,
+                effective_top,
+            )
+        );
+    } else if as_json {
         print_json(
             files.len(),
             elapsed_ms,
@@ -216,7 +271,7 @@ fn print_help() {
     eprintln!(
         "\
 USAGE:
-  zing flutter-audit [--diff] [--info] [--strict] [--all] [--top N] [--json] [--rules <file>] [dir_or_file...]
+  zing flutter-audit [--diff] [--info] [--strict] [--all] [--top N] [--json | --ai] [--rules <file>] [dir_or_file...]
 
 RULES:
   FL-RAW-SEARCH-FIELD     Ad-hoc search TextField instead of StandardSearchBar
@@ -691,6 +746,68 @@ fn print_json(
     println!("]}}");
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_ai_flutter(
+    files: usize,
+    elapsed_ms: u128,
+    errors: usize,
+    warns: usize,
+    infos: usize,
+    overrides: usize,
+    findings: &[Finding],
+    top: Option<usize>,
+) -> String {
+    let total = findings.len();
+    let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+    let mut out = String::new();
+    ai::write_header(
+        &mut out,
+        "flutter-audit",
+        &[
+            ("files", files.to_string()),
+            ("errors", errors.to_string()),
+            ("warns", warns.to_string()),
+            ("infos", infos.to_string()),
+            ("overrides", overrides.to_string()),
+            ("ms", elapsed_ms.to_string()),
+        ],
+    );
+    if total > 0 {
+        ai::write_section(
+            &mut out,
+            "findings",
+            shown,
+            total,
+            None,
+            &["sev", "rule", "file", "line", "msg"],
+        );
+        for f in findings.iter().take(shown) {
+            let sev = match f.severity {
+                Severity::Error => "error",
+                Severity::Warn => "warn",
+                Severity::Info => "info",
+            };
+            let line_s = f.line.to_string();
+            ai::write_row(
+                &mut out,
+                &[
+                    (sev, 0),
+                    (f.rule_id, 32),
+                    (&f.file, ai::PATH_CAP),
+                    (&line_s, 0),
+                    (f.message, ai::TEXT_CAP),
+                ],
+            );
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,5 +854,16 @@ Widget build(BuildContext context) {
             .filter(|f| f.rule_id == "FL-FIXED-WIDE-WIDTH")
             .collect();
         assert_eq!(width_hits.len(), 1);
+
+        let ai_out = render_ai_flutter(1, 5, 0, findings.len(), 0, overrides, &findings, Some(1));
+        assert!(ai_out.starts_with("@zing cmd=flutter-audit files=1 errors=0 "));
+        assert!(ai_out.contains("#findings[1/2]\tsev\trule\tfile\tline\tmsg\n"));
+        assert!(ai_out.contains("> omitted=1 next=\"--top 2\"\n"));
+
+        let ai_clean = render_ai_flutter(1, 2, 0, 0, 0, 0, &[], None);
+        assert_eq!(
+            ai_clean.trim(),
+            "@zing cmd=flutter-audit files=1 errors=0 warns=0 infos=0 overrides=0 ms=2"
+        );
     }
 }

@@ -1,3 +1,4 @@
+use crate::ai;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -59,9 +60,23 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
+    let ai_early = ai::has_ai_flag(args);
+    let err_out = |msg: &str, hint: Option<&str>| -> (ExitCode, String) {
+        if ai_early {
+            (
+                ExitCode::from(2),
+                format!("{}\n", ai::format_err("map", msg, hint)),
+            )
+        } else {
+            (ExitCode::from(2), format!("zing map: {msg}\n"))
+        }
+    };
+
     let mut grep_terms: Vec<String> = Vec::new();
     let mut show_range = false;
     let mut slice_mode = false;
+    let mut as_ai = false;
+    let mut top: Option<usize> = None;
     let mut context_lines: usize = 0;
     let mut max_bytes = DEFAULT_MAX_BYTES;
     let mut explicit_max_bytes = false;
@@ -75,23 +90,25 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
                 if let Some(val) = args.get(i) {
                     grep_terms.push(val.to_string());
                 } else {
-                    return (
-                        ExitCode::from(2),
-                        "zing map: --grep requires a value\n".to_string(),
-                    );
+                    return err_out("--grep requires a value", Some("pass --grep <substr>"));
                 }
             }
             "--range" => show_range = true,
             "--slice" => slice_mode = true,
+            "--ai" => as_ai = true,
+            "--top" => {
+                i += 1;
+                match ai::parse_top(args.get(i)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => return err_out(msg, None),
+                }
+            }
             "--context" | "-C" => {
                 i += 1;
                 if let Some(val) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
                     context_lines = val.min(20);
                 } else {
-                    return (
-                        ExitCode::from(2),
-                        "zing map: --context requires an integer\n".to_string(),
-                    );
+                    return err_out("--context requires an integer", None);
                 }
             }
             "--max-bytes" => {
@@ -100,22 +117,19 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
                     max_bytes = val.max(256);
                     explicit_max_bytes = true;
                 } else {
-                    return (
-                        ExitCode::from(2),
-                        "zing map: --max-bytes requires an integer\n".to_string(),
-                    );
+                    return err_out("--max-bytes requires an integer", None);
                 }
             }
             "-h" | "--help" => {
                 return (
                     ExitCode::SUCCESS,
-                    "Usage: zing map [--grep <a|b>...] [--range] [--slice] [-C|--context <N>] [--max-bytes <N>] <file...>\n".to_string(),
+                    "Usage: zing map [--grep <a|b>...] [--range] [--slice] [-C|--context <N>] [--max-bytes <N>] [--ai] [--top <N>] <file...>\n".to_string(),
                 );
             }
             other if other.starts_with('-') => {
-                return (
-                    ExitCode::from(2),
-                    format!("zing map: unknown option '{other}'\n"),
+                return err_out(
+                    &format!("unknown option '{other}'"),
+                    Some("run 'zing map --help'"),
                 );
             }
             other => files.push(other.to_string()),
@@ -124,14 +138,7 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
     }
 
     if files.is_empty() {
-        return (
-            ExitCode::from(2),
-            "zing map: specify at least one file\n".to_string(),
-        );
-    }
-
-    if slice_mode && !explicit_max_bytes {
-        max_bytes = DEFAULT_SLICE_MAX_BYTES;
+        return err_out("specify at least one file", Some("zing map --ai <file>"));
     }
 
     let raw_grep = if grep_terms.is_empty() {
@@ -139,6 +146,14 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
     } else {
         Some(grep_terms.join("|"))
     };
+
+    if as_ai {
+        return render_ai_map(&files, raw_grep.as_deref(), top);
+    }
+
+    if slice_mode && !explicit_max_bytes {
+        max_bytes = DEFAULT_SLICE_MAX_BYTES;
+    }
 
     let mut out = String::new();
     let mut any_err = false;
@@ -247,6 +262,97 @@ pub(crate) fn run_captured(args: &[String]) -> (ExitCode, String) {
     }
 
     let code = if any_err {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    };
+    (code, out)
+}
+
+fn render_ai_map(files: &[String], grep: Option<&str>, top: Option<usize>) -> (ExitCode, String) {
+    struct AiSym {
+        file: String,
+        line: usize,
+        end: usize,
+        sig: String,
+    }
+
+    let mut rows: Vec<AiSym> = Vec::new();
+    let mut total_lines = 0usize;
+    let mut read_errs = 0usize;
+
+    for file in files {
+        let path = Path::new(file);
+        match fs::read_to_string(path) {
+            Ok(content) => {
+                let lang = detect_lang(path);
+                let file_lines = content.lines().count();
+                total_lines += file_lines;
+                for (line_no, _indent, sig) in extract_symbols(&content, lang, grep) {
+                    let end_line =
+                        find_block_end(&content, lang, line_no).min(file_lines.max(line_no));
+                    rows.push(AiSym {
+                        file: file.clone(),
+                        line: line_no,
+                        end: end_line,
+                        sig,
+                    });
+                }
+            }
+            Err(e) => {
+                read_errs += 1;
+                ai::eprint_err("map", &format!("failed reading {file}: {e}"), None);
+            }
+        }
+    }
+
+    let total = rows.len();
+    let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+
+    let mut scalars = vec![
+        ("files", files.len().to_string()),
+        ("symbols", total.to_string()),
+        ("lines", total_lines.to_string()),
+    ];
+    if let Some(pat) = grep {
+        scalars.push(("grep", pat.to_string()));
+    }
+    if read_errs > 0 {
+        scalars.push(("errs", read_errs.to_string()));
+    }
+
+    let mut out = String::with_capacity(128 + shown * 80);
+    ai::write_header(&mut out, "map", &scalars);
+    if total > 0 {
+        ai::write_section(
+            &mut out,
+            "symbols",
+            shown,
+            total,
+            None,
+            &["file", "line", "end", "sig"],
+        );
+        for r in rows.iter().take(shown) {
+            let line_s = r.line.to_string();
+            let end_s = r.end.to_string();
+            ai::write_row(
+                &mut out,
+                &[
+                    (&r.file, ai::PATH_CAP),
+                    (&line_s, 0),
+                    (&end_s, 0),
+                    (&r.sig, ai::TEXT_CAP),
+                ],
+            );
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total} | --grep <substr>"),
+        );
+    }
+
+    let code = if read_errs > 0 {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -976,6 +1082,63 @@ impl Config {
         let (cap_code, cap_out) = run_captured(&capped_args);
         assert_eq!(cap_code, ExitCode::SUCCESS);
         assert!(cap_out.contains("capped at 256B"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn map_ai_emits_tsv_omission_and_empty_receipts() {
+        let tmp = std::env::temp_dir().join("zing-map-ai-test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("demo.rs");
+        fs::write(
+            &file,
+            "pub fn alpha() -> u32 {\n    1\n}\n\npub fn beta() -> u32 {\n    2\n}\n\npub fn gamma() -> u32 {\n    3\n}\n",
+        )
+        .unwrap();
+
+        let (code, out) = run_captured(&[
+            "--ai".to_string(),
+            "--top".to_string(),
+            "2".to_string(),
+            file.display().to_string(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].starts_with("@zing cmd=map files=1 symbols=3 "));
+        assert_eq!(lines[1], "#symbols[2/3]\tfile\tline\tend\tsig");
+        assert_eq!(lines[2].split('\t').count(), 4);
+        assert!(lines[2].contains("pub fn alpha()"));
+        assert_eq!(lines[4], "> omitted=1 next=\"--top 3 | --grep <substr>\"");
+
+        // --top 0 returns all symbols with no omission receipt
+        let (code_all, out_all) = run_captured(&[
+            "--ai".to_string(),
+            "--top".to_string(),
+            "0".to_string(),
+            file.display().to_string(),
+        ]);
+        assert_eq!(code_all, ExitCode::SUCCESS);
+        assert!(out_all.contains("#symbols[3/3]\tfile\tline\tend\tsig"));
+        assert!(!out_all.contains("> omitted="));
+
+        // 0 matched symbols emits affirmative 1-line receipt
+        let (code_empty, out_empty) = run_captured(&[
+            "--ai".to_string(),
+            "--grep".to_string(),
+            "does_not_exist".to_string(),
+            file.display().to_string(),
+        ]);
+        assert_eq!(code_empty, ExitCode::SUCCESS);
+        assert_eq!(out_empty.lines().count(), 1);
+        assert!(out_empty.contains("@zing cmd=map files=1 symbols=0 "));
+
+        // Parse error in --ai mode emits !err zing:
+        let (code_err, out_err) = run_captured(&["--ai".to_string()]);
+        assert_eq!(code_err, ExitCode::from(2));
+        assert!(out_err.starts_with("!err zing: map: "));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

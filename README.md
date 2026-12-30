@@ -75,6 +75,27 @@ Full timing breakdowns and reproduction commands live in [BENCHMARKS.md](BENCHMA
 
 Full flags, options, and examples live in [COMMANDS.md](COMMANDS.md).
 
+## Agent-Compact Output (`--ai`)
+
+All 15 inspection, query, and audit commands (`map`, `impact`, `check`, `verify`, `kb`, `libs`, `code-audit`, `skill-audit`, `sql-lint`, `sec-audit`, `plugins`, `env-audit`, `flutter-audit`, `snap`, and `tools`) support `--ai` (with optional `--top <N>`, where `0` returns all rows). Default human output and `--json` stay untouched.
+
+`--ai` emits a strict 4-prefix wire format with zero ANSI escape codes:
+
+- `@zing cmd=<subcmd> ...` single-line scalar header with counts and units (emitted even on 0 hits or 0 findings).
+- `#<section>[shown/total]\tc1\tc2...` schema-once TSV header (tab before the first column name) followed by single-line-sanitized rows (tabs, newlines, and control bytes collapse to spaces; empty cells emit `-`; long values use 60/40 `head~tail` middle-truncation).
+- `> omitted=<N> next="..."` explicit receipt whenever rows are capped.
+- `!err zing: ...` single-line error format on `stderr`.
+
+```text
+$ zing map --ai --top 3 src/ai.rs
+@zing cmd=map files=1 symbols=28 lines=396
+#symbols[3/28]	file	line	end	sig
+src/ai.rs	16	16	pub const DEFAULT_TOP: usize = 15;
+src/ai.rs	19	19	pub const PATH_CAP: usize = 72;
+src/ai.rs	22	22	pub const TEXT_CAP: usize = 96;
+> omitted=25 next="--top 28 | --grep <substr>"
+```
+
 ## Break-Even Scope
 
 - **Small repos (`<20` files or `<5k` LOC):** Use `rg -n` and native bounded file reads directly; skip `zing map`, `zing slice`, and `zing impact` (extra pre-read turns cost more than reading small files directly).

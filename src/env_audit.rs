@@ -1,3 +1,4 @@
+use crate::ai;
 use crate::config::load_project_config;
 use crate::plugins::discover_inventory;
 use crate::tools::{find_binary, load_user_tools};
@@ -148,26 +149,62 @@ struct RepoScan {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
     let mut target_dir: Option<PathBuf> = None;
     let mut catalog_dirs: Vec<PathBuf> = Vec::new();
     let mut as_json = false;
+    let mut as_ai = false;
+    let mut top: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => as_json = true,
+            "--ai" => as_ai = true,
+            "--top" => {
+                i += 1;
+                match ai::parse_top(args.get(i)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => {
+                        if ai_early {
+                            ai::eprint_err("env-audit", msg, None);
+                        } else {
+                            eprintln!("zing env-audit: {msg}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--catalog" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
                     catalog_dirs.push(PathBuf::from(p));
                 } else {
-                    eprintln!("zing env-audit: --catalog requires a directory path");
+                    if ai_early {
+                        ai::eprint_err("env-audit", "--catalog requires a directory path", None);
+                    } else {
+                        eprintln!("zing env-audit: --catalog requires a directory path");
+                    }
                     return ExitCode::from(2);
                 }
             }
             "-h" | "--help" => {
-                eprintln!("Usage: zing env-audit [--json] [--catalog <skills_dir>] [project_dir]");
+                eprintln!(
+                    "Usage: zing env-audit [--json | --ai] [--top <N>] [--catalog <skills_dir>] [project_dir]"
+                );
                 return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                if ai_early {
+                    ai::eprint_err(
+                        "env-audit",
+                        &format!("unknown option '{other}'"),
+                        Some("run 'zing env-audit --help'"),
+                    );
+                } else {
+                    eprintln!("zing env-audit: unknown option '{other}'");
+                }
+                return ExitCode::from(2);
             }
             other => target_dir = Some(PathBuf::from(other)),
         }
@@ -179,7 +216,15 @@ pub fn run(args: &[String]) -> ExitCode {
         .unwrap_or_else(|| PathBuf::from("."));
 
     if !root.is_dir() {
-        eprintln!("zing env-audit: '{}' is not a directory", root.display());
+        if ai_early {
+            ai::eprint_err(
+                "env-audit",
+                &format!("'{}' is not a directory", root.display()),
+                None,
+            );
+        } else {
+            eprintln!("zing env-audit: '{}' is not a directory", root.display());
+        }
         return ExitCode::from(2);
     }
 
@@ -268,6 +313,27 @@ pub fn run(args: &[String]) -> ExitCode {
             format!("{} [{status}]", u.name)
         })
         .collect();
+
+    if as_ai {
+        print!(
+            "{}",
+            render_ai_env_audit(
+                scan.files_scanned,
+                &stacks,
+                &scaffolding,
+                &missing_fast,
+                &context_tools,
+                &cache_notes,
+                &plugin_ids,
+                &active_matched,
+                &covered_by_plugins,
+                &mount_from_catalog,
+                &uncovered_gaps,
+                top,
+            )
+        );
+        return ExitCode::SUCCESS;
+    }
 
     if as_json {
         print_json_report(
@@ -1339,6 +1405,116 @@ fn print_json_report(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_ai_env_audit(
+    files_scanned: usize,
+    stacks: &BTreeSet<String>,
+    scaffolding: &BTreeSet<String>,
+    missing_fast: &[String],
+    context_tools: &[String],
+    cache_notes: &[String],
+    plugin_ids: &[String],
+    active_matched: &[String],
+    covered_by_plugins: &[String],
+    mount_from_catalog: &[String],
+    uncovered_gaps: &[String],
+    top: Option<usize>,
+) -> String {
+    let mut out = String::new();
+    ai::write_header(
+        &mut out,
+        "env-audit",
+        &[
+            ("files", files_scanned.to_string()),
+            ("stacks", stacks.len().to_string()),
+            ("plugins", plugin_ids.len().to_string()),
+            ("gaps", uncovered_gaps.len().to_string()),
+            ("missing_cli", missing_fast.len().to_string()),
+            ("cache_notes", cache_notes.len().to_string()),
+        ],
+    );
+
+    let mut stack_rows: Vec<(&str, &str)> = Vec::new();
+    for s in stacks {
+        stack_rows.push((s.as_str(), "primary"));
+    }
+    for s in scaffolding {
+        stack_rows.push((s.as_str(), "scaffolding"));
+    }
+    if !stack_rows.is_empty() {
+        let total = stack_rows.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        ai::write_section(&mut out, "stacks", shown, total, None, &["stack", "kind"]);
+        for &(s, kind) in stack_rows.iter().take(shown) {
+            ai::write_row(&mut out, &[(s, 32), (kind, 0)]);
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+
+    let mut skill_rows: Vec<(&str, &str)> = Vec::new();
+    for s in active_matched {
+        skill_rows.push(("active", s.as_str()));
+    }
+    for s in covered_by_plugins {
+        skill_rows.push(("plugin", s.as_str()));
+    }
+    for s in mount_from_catalog {
+        skill_rows.push(("catalog", s.as_str()));
+    }
+    for s in uncovered_gaps {
+        skill_rows.push(("gap", s.as_str()));
+    }
+    if !skill_rows.is_empty() {
+        let total = skill_rows.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        ai::write_section(
+            &mut out,
+            "skills",
+            shown,
+            total,
+            None,
+            &["status", "detail"],
+        );
+        for &(st, det) in skill_rows.iter().take(shown) {
+            ai::write_row(&mut out, &[(st, 0), (det, ai::TEXT_CAP)]);
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+
+    let mut tool_rows: Vec<(&str, &str)> = Vec::new();
+    for t in missing_fast {
+        tool_rows.push(("missing_cli", t.as_str()));
+    }
+    for t in context_tools {
+        tool_rows.push(("context_tool", t.as_str()));
+    }
+    for c in cache_notes {
+        tool_rows.push(("cache", c.as_str()));
+    }
+    if !tool_rows.is_empty() {
+        let total = tool_rows.len();
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, total);
+        ai::write_section(&mut out, "notes", shown, total, None, &["kind", "detail"]);
+        for &(kind, det) in tool_rows.iter().take(shown) {
+            ai::write_row(&mut out, &[(kind, 0), (det, ai::TEXT_CAP)]);
+        }
+        ai::write_omitted(
+            &mut out,
+            total.saturating_sub(shown),
+            &format!("--top {total}"),
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1438,5 +1614,32 @@ mod tests {
         assert!(brew_hints
             .iter()
             .any(|h| h == "brew install rtk-ai/tap/rtk"));
+    }
+
+    #[test]
+    fn env_audit_ai_emits_header_and_capped_sections() {
+        let mut stacks = BTreeSet::new();
+        stacks.insert("rust".to_string());
+        let scaff = BTreeSet::new();
+        let out = render_ai_env_audit(
+            12,
+            &stacks,
+            &scaff,
+            &["fd".to_string(), "tokei".to_string()],
+            &[],
+            &[],
+            &["zing".to_string()],
+            &["rust-standards (rust)".to_string()],
+            &[],
+            &[],
+            &[],
+            Some(1),
+        );
+        assert!(out.starts_with(
+            "@zing cmd=env-audit files=12 stacks=1 plugins=1 gaps=0 missing_cli=2 cache_notes=0\n"
+        ));
+        assert!(out.contains("#stacks[1/1]\tstack\tkind\n"));
+        assert!(out.contains("#notes[1/2]\tkind\tdetail\n"));
+        assert!(out.contains("> omitted=1 next=\"--top 2\"\n"));
     }
 }
