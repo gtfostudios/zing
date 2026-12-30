@@ -850,32 +850,31 @@ fn cmd_blueprint(libs: &[LibEntry], args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let (title, rec_libs, docs, notes): (&str, &[&str], &[&str], &[&str]) = match kind.as_str() {
+    let (title, tag_hints, notes): (&str, &[&str], &[&str]) = match kind.as_str() {
         "daemon" => (
             "Rust Long-Running Daemon",
-            &["gtfo-sec", "gtfo-net", "gtfo-math", "sqwsh", "jarrah-json", "dinkydb"],
             &[
-                "RUST_OPTIMIZATION_AND_BEST_PRACTICES.md",
-                "TOML_CONFIGURATION_STANDARD.md",
-                "SECURITY_AND_SANDBOX_STANDARD.md",
-                "HARDWARE_ACCELERATION_STANDARD.md",
+                "ct-eq",
+                "cidr",
+                "ssrf",
+                "rate-limit",
+                "zstd",
+                "json",
+                "embedded-db",
+                "toml",
+                "sandbox",
             ],
             &[
                 "Use #![forbid(unsafe_code)] in engine/protocol crates; quarantine SIMD/FFI in leaf crates",
                 "Use mimalloc + panic = \"abort\" + lto = \"thin\" (lto = \"fat\" in release-dist)",
                 "Use TOML v1.1 (toml = \"1\") with Config::from_toml_str() + immediate .validate()",
                 "Drop std::sync::Mutex before every .await; enable clippy::await_holding_lock",
-                "Validate DNS-resolved SocketAddrs via gtfo-net::validate_connect_addrs (no DNS rebinding)",
+                "Validate DNS-resolved SocketAddrs at connect time (prevent DNS rebinding TOCTOU)",
             ],
         ),
         "cli" => (
             "Lean Zero/Low-Dep Rust CLI",
-            &["sqwsh", "jarrah-json", "gtfo-sec", "gtfo-math", "piccy"],
-            &[
-                "RUST_OPTIMIZATION_AND_BEST_PRACTICES.md#4.1",
-                "TOML_CONFIGURATION_STANDARD.md",
-                "HARDWARE_ACCELERATION_STANDARD.md",
-            ],
+            &["zstd", "json", "image", "simd", "toml", "ct-eq"],
             &[
                 "Skip tokio/hyper/serde if synchronous std I/O over a reusable buffer suffices",
                 "Never compile distributed binaries with -C target-cpu=native (use runtime SIMD dispatch)",
@@ -884,42 +883,30 @@ fn cmd_blueprint(libs: &[LibEntry], args: &[String]) -> ExitCode {
         ),
         "php-ext" => (
             "Native Rust Zend PHP 8.5+ Extension (.so)",
-            &["gtfo-php", "sqwsh", "jarrah-json", "gtfo-math", "gtfo-sec", "gtfo-net"],
-            &[
-                "PHP_EXTENSIONS_STANDARD.md",
-                "RUST_OPTIMIZATION_AND_BEST_PRACTICES.md#1.5",
-            ],
+            &["zend-abi", "php85", "zstd", "json", "ct-eq", "cidr"],
             &[
                 "Split pure #![forbid(unsafe_code)] protocol crate from thin cdylib Zend binding crate",
-                "Wrap every zif_handler in gtfo_php::zend::catch_zend_panic",
-                "Use ShapeTemplate for associative rows (never overwrite Bucket.val.u2)",
-                "Use gtfo_php::shm::SealedShmMapping for >= 64 KiB AF_UNIX payloads",
+                "Wrap every Zend FFI entrypoint in catch_unwind to prevent panics crossing the C ABI",
+                "Use safe associative-row templates (never overwrite Zend Bucket.val.u2)",
+                "Use memfd/SCM_RIGHTS shared memory for >= 64 KiB AF_UNIX payloads",
                 "Reset persistent worker state deterministically in RSHUTDOWN",
             ],
         ),
         "parser" => (
             "Zero-Copy Parser / Document Engine",
-            &["jarrah-json", "yabby-xml", "gander-mime", "scribbly-md", "kooks-feed", "sqwsh"],
-            &[
-                "RUST_OPTIMIZATION_AND_BEST_PRACTICES.md#1",
-                "HARDWARE_ACCELERATION_STANDARD.md#2",
-            ],
+            &["json", "xml", "mime", "markdown", "rss", "zstd"],
             &[
                 "Use flat Vec<Slot> arenas with u32 IDs + 16B inline ByteView strings",
                 "Enforce hard depth, byte, and expansion-ratio caps; zero .unwrap() on untrusted bytes",
-                "Use reusable TapeBuf / jump-table dispatch + fast-path bailout",
+                "Use reusable tape buffers / jump-table dispatch + fast-path bailout",
             ],
         ),
         "mobile" => (
             "Android / Cross-Platform Mobile App",
-            &["gtfo-android-core", "dinkydb", "scribbly-md", "piccy"],
+            &["strongbox", "ota-updater", "embedded-db", "markdown", "image"],
             &[
-                "LIBRARY_AND_VIBE_CODING_STANDARD.md",
-                "SECURITY_AND_SANDBOX_STANDARD.md",
-            ],
-            &[
-                "Store tokens/secrets in GtfoStrongBoxVault (never raw SharedPreferences)",
-                "Bridge heavy Rust engines via panic-guarded JNI cdylibs (dinkydb-ffi, scribbly-md)",
+                "Store tokens/secrets in hardware-backed Keystore/StrongBox (never raw SharedPreferences)",
+                "Bridge heavy Rust engines via panic-guarded JNI cdylibs",
             ],
         ),
         other => {
@@ -928,18 +915,27 @@ fn cmd_blueprint(libs: &[LibEntry], args: &[String]) -> ExitCode {
         }
     };
 
+    let matched: Vec<&LibEntry> = libs
+        .iter()
+        .filter(|lib| {
+            tag_hints.iter().any(|hint| {
+                lib.capabilities.iter().any(|t| t.eq_ignore_ascii_case(hint))
+                    || lib.synonyms.iter().any(|t| t.eq_ignore_ascii_case(hint))
+                    || lib.lang.to_ascii_lowercase().contains(hint)
+            })
+        })
+        .collect();
+
     println!("=== Blueprint: {title} ===");
-    println!("Recommended libraries (run `zing libs show <name>` for recipes):");
-    for &lname in rec_libs {
-        if let Some(lib) = libs.iter().find(|l| l.name == lname) {
+    println!("Recommended libraries from libs.toml (run `zing libs show <name>` for recipes):");
+    if matched.is_empty() {
+        println!(
+            "  (no matching libraries registered yet — run `zing libs sync <dir>` to populate libs.toml)"
+        );
+    } else {
+        for lib in matched {
             println!("  - {:<18} [{}] {}", lib.name, lib.tier, lib.notes);
-        } else {
-            println!("  - {lname:<18} (not yet in libs.toml)");
         }
-    }
-    println!("Studio docs (projects/docs/):");
-    for d in docs {
-        println!("  - {d}");
     }
     println!("Non-negotiable guardrails:");
     for n in notes {

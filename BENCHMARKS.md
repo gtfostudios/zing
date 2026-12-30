@@ -134,11 +134,11 @@ The biggest permanent win of the hybrid model is **runtime efficiency after the 
 cargo build --release
 
 # 2. Shallow-clone the 4 pinned upstream references
-mkdir -p research/http research/security research/build
-git clone --depth 1 https://github.com/reorx/httpstat.git research/http/httpstat
-git clone --depth 1 https://github.com/gitleaks/gitleaks.git research/security/gitleaks
-git clone --depth 1 https://github.com/ninja-build/ninja.git research/build/ninja
-git clone --depth 1 https://github.com/curl/curl.git research/http/curl
+mkdir -p bench-refs/http bench-refs/security bench-refs/build
+git clone --depth 1 https://github.com/reorx/httpstat.git bench-refs/http/httpstat
+git clone --depth 1 https://github.com/gitleaks/gitleaks.git bench-refs/security/gitleaks
+git clone --depth 1 https://github.com/ninja-build/ninja.git bench-refs/build/ninja
+git clone --depth 1 https://github.com/curl/curl.git bench-refs/http/curl
 
 # 3. Run the full Vanilla vs. Hybrid A/B harness + Orchestrator bonus
 python3 benchmarks/run_ab.py \
