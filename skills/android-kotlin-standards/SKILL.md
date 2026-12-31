@@ -1,18 +1,20 @@
 ---
 name: android-kotlin-standards
 description: >-
-  Android Kotlin, Jetpack Compose Material 3, StateFlow, Gradle build caching, JNI/NDK, and APK signing.
-  Trigger ONLY for native Android Kotlin/Compose/Gradle work; never load for web, PHP, or pure server tasks.
+  Native Android Kotlin, Compose, Dark Zinc UI, StateFlow, Gradle, and JNI. Trigger ONLY for
+  existing Kotlin apps or Android-only OS surfaces; new mobile apps default to
+  `flutter-dart-standards` (Flutter + Rust).
 ---
 
 # `android-kotlin-standards` — Native Android (Kotlin & Jetpack Compose)
 
-**BLUF**: Build unidirectional Jetpack Compose + Material 3 UIs backed by `StateFlow` ViewModels, lifecycle-aware coroutines, cached Gradle KTS builds, isolated JNI/Room repositories, and keystore-verified release signing.
+**BLUF**: **New mobile apps default to Flutter + Rust (`flutter-dart-standards`)** to avoid maintaining duplicate native codebases. Use native Kotlin/Jetpack Compose only for existing Kotlin repos or Android-only OS surfaces (Android Auto, Android TV, deep `ForegroundService`/StrongBox daemons), using **Mobile Dark Zinc** UI, `StateFlow` ViewModels, cached Gradle KTS builds, panic-guarded Rust/C++ JNI, and verified release signing.
 
 ## 1. Architecture, UI & Gesture Matrix (`IF / THEN`)
 
 | Concern | Required Android Standard | Forbidden |
 | :--- | :--- | :--- |
+| New mobile app (default) | Scaffold in **Flutter + Rust (`flutter-dart-standards`)** for one shared UI + Rust core across platforms; use Kotlin/Compose only for existing Kotlin repos or Android-only OS surfaces | Starting a greenfield cross-platform mobile app as separate native Kotlin + Swift codebases |
 | UI & state | Stateless `@Composable` hoisting events (`onAction`) up and collecting `StateFlow` via `collectAsStateWithLifecycle()`; stable `LazyColumn` `key = { it.id }` + `contentType` | Passing `ViewModel` or `Context` into leaf composables; `GlobalScope` coroutines; unkeyed dynamic lists |
 | Visual system (default) | **Mobile Dark Zinc** OLED standard ([references/mobile-dark-zinc-ui.md](references/mobile-dark-zinc-ui.md)): `#000000` canvas, `#121214` `20dp` grouped cards + `1dp` `#242428` borders, `#1F1F23` inset dividers, `#2563EB`/`#3B82F6` primary & switches, `#4ADE80` status dots, `#DC2626` destructive only, non-wrapping `>=46dp` buttons | Nested cards inside cards; blue-slate canvas tints; brown/yellow/amber accents; wrapping action button text |
 | Edge-to-edge, insets & predictive back (SDK 35+) | `enableEdgeToEdge()` in `onCreate()`, `Scaffold` `innerPadding`, `WindowInsets.safeDrawing` / `.imePadding()`, `LazyColumn(contentPadding = WindowInsets.navigationBars.asPaddingValues())`, `android:enableOnBackInvokedCallback="true"` (see [references/compose-ui-gestures-insets.md](references/compose-ui-gestures-insets.md)) | Hardcoded status/nav bar heights; clipping lists above translucent nav bars; unconditional `BackHandler(true)` breaking predictive-back swipe previews |
