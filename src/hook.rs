@@ -23,7 +23,8 @@ const DEFAULT_ORCH_CTX_WARN: u64 = 150_000;
 const MID_TURN_GAUGE_STRIDE: u32 = 8;
 const CTX_RESET_BELOW: u64 = 80_000;
 const MAX_UNBOUNDED_READ_BYTES: u64 = 24 * 1024;
-const DEFAULT_UNBOUNDED_BURST_BYTES: u64 = 48 * 1024;
+// Emergency brake only: keeps normal 2–4 file parallel reads friction-free (avoids ~10k retry tolls).
+const DEFAULT_UNBOUNDED_BURST_BYTES: u64 = 96 * 1024;
 const MIN_BURST_DENY_BYTES: u64 = 12 * 1024;
 const READ_BURST_WINDOW_SECS: u64 = 15;
 const MAX_UNBOUNDED_STEP_LOG_BYTES: u64 = 20 * 1024;
@@ -1733,15 +1734,15 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
-        // Create 4 code files of ~14 KB each (each >=12 KB floor & <24 KB single-file limit; 56 KB total > 48 KB burst)
+        // Create 5 code files of ~20 KB each (each >=12 KB floor & <24 KB single-file limit; 100 KB total > 96 KB burst)
         let mut files = Vec::new();
-        for idx in 0..4 {
+        for idx in 0..5 {
             let f = tmp.join(format!("mod_{idx}.rs"));
             let mut src = String::new();
-            for j in 0..440 {
+            for j in 0..600 {
                 src.push_str(&format!("pub fn f_{idx}_{j}() -> usize {{ {j} }}\n"));
             }
-            assert!(src.len() >= 13 * 1024 && src.len() < 20 * 1024);
+            assert!(src.len() >= 19 * 1024 && src.len() < 24 * 1024);
             fs::write(&f, src).unwrap();
             files.push(f);
         }
@@ -1756,30 +1757,24 @@ mod tests {
             )
         };
 
-        // First 3 files (~42 KB total) pass; 4th (~56 KB > 48 KB) trips burst guard once, then allows on retry
-        assert_eq!(
-            handle_pre_tool_use(make_req(&files[0]).as_bytes()),
-            "{\"decision\":\"allow\"}"
-        );
-        assert_eq!(
-            handle_pre_tool_use(make_req(&files[1]).as_bytes()),
-            "{\"decision\":\"allow\"}"
-        );
-        assert_eq!(
-            handle_pre_tool_use(make_req(&files[2]).as_bytes()),
-            "{\"decision\":\"allow\"}"
-        );
+        // First 4 files (~80 KB total) pass; 5th (~100 KB > 96 KB) trips burst guard once, then allows on retry
+        for f in &files[..4] {
+            assert_eq!(
+                handle_pre_tool_use(make_req(f).as_bytes()),
+                "{\"decision\":\"allow\"}"
+            );
+        }
         // Tiny files (<12 KB floor) must NEVER be burst-denied even when burst sum is near limit
         assert_eq!(
             handle_pre_tool_use(make_req(&tiny).as_bytes()),
             "{\"decision\":\"allow\"}"
         );
-        let fourth = handle_pre_tool_use(make_req(&files[3]).as_bytes());
-        assert!(fourth.contains("\"decision\":\"deny\""));
-        assert!(fourth.contains("Unbounded read burst"));
-        assert!(fourth.contains("Symbol map"));
+        let fifth = handle_pre_tool_use(make_req(&files[4]).as_bytes());
+        assert!(fifth.contains("\"decision\":\"deny\""));
+        assert!(fifth.contains("Unbounded read burst"));
+        assert!(fifth.contains("Symbol map"));
         assert_eq!(
-            handle_pre_tool_use(make_req(&files[3]).as_bytes()),
+            handle_pre_tool_use(make_req(&files[4]).as_bytes()),
             "{\"decision\":\"allow\"}"
         );
 
