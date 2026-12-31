@@ -919,7 +919,9 @@ fn cmd_blueprint(libs: &[LibEntry], args: &[String]) -> ExitCode {
         .iter()
         .filter(|lib| {
             tag_hints.iter().any(|hint| {
-                lib.capabilities.iter().any(|t| t.eq_ignore_ascii_case(hint))
+                lib.capabilities
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(hint))
                     || lib.synonyms.iter().any(|t| t.eq_ignore_ascii_case(hint))
                     || lib.lang.to_ascii_lowercase().contains(hint)
             })
