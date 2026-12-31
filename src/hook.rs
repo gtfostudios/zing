@@ -3,7 +3,7 @@
 //! Strictly follows camelCase protojson hook contracts and fails open (`{}` / `allow`) on errors:
 //! - `session-start`: micro-pulse via `snap::build_hook_micro_pulse` (`{}` when clean/non-git).
 //! - `pre-invocation`: 0-model-token `metadata.user_markdown` nudge at 120k/200k context tokens.
-//! - `pre-tool-use`: verbose-only pure-Rust `rtk` rewrite + single-shot >24 KB code / >20 KB step-log + >36 KB burst `read_file` guard.
+//! - `pre-tool-use`: verbose-only pure-Rust `rtk` rewrite (single-line `&&` & safe multiline) + single-shot >24 KB code / >20 KB step-log + >48 KB burst `read_file` guard (12 KB per-file floor).
 //! - `post-tool-use`: per-conversation `edit_file`/`write_file` path ledger (parallel-safe `O_APPEND`).
 //! - `stop`: concurrency-safe uncommitted-edit guard nudging once per turn (`continuationActive` aware).
 
@@ -23,11 +23,13 @@ const DEFAULT_ORCH_CTX_WARN: u64 = 150_000;
 const MID_TURN_GAUGE_STRIDE: u32 = 8;
 const CTX_RESET_BELOW: u64 = 80_000;
 const MAX_UNBOUNDED_READ_BYTES: u64 = 24 * 1024;
-const DEFAULT_UNBOUNDED_BURST_BYTES: u64 = 36 * 1024;
+const DEFAULT_UNBOUNDED_BURST_BYTES: u64 = 48 * 1024;
+const MIN_BURST_DENY_BYTES: u64 = 12 * 1024;
 const READ_BURST_WINDOW_SECS: u64 = 15;
 const MAX_UNBOUNDED_STEP_LOG_BYTES: u64 = 20 * 1024;
 const LARGE_DIR_LS_THRESHOLD: usize = 25;
 const MAX_CHAIN_SEGMENTS: usize = 6;
+const MAX_MULTILINE_LINES: usize = 12;
 const MAX_MAP_HINT_BYTES: usize = 1800;
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -443,8 +445,9 @@ fn handle_pre_tool_use(stdin_bytes: &[u8]) -> String {
                     json_escape(&reason)
                 );
             }
-            // Cumulative burst guard for parallel mid-size code reads slipping under 24 KB each
-            if !is_step_log {
+            // Cumulative burst guard for parallel mid-size code reads (12..=24 KB each).
+            // Files <12 KB are never burst-denied so tiny modules do not burn an extra LLM turn.
+            if !is_step_log && meta.len() >= MIN_BURST_DENY_BYTES {
                 let burst_limit = env::var("ZING_READ_BURST_BYTES")
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok())
@@ -484,11 +487,12 @@ fn rtk_available() -> bool {
 }
 
 /// Strict pure-Rust verbose-only `rtk` rewrite allowlist.
-/// Supports safe `&&` chains (1..=6 segments), rewriting only high-output segments while
-/// rejecting pipes, redirects, `||`, `;`, subshells, heredocs, SSH, and low-output commands.
+/// Supports safe `&&` chains (1..=6 segments) and simple multiline command blocks (<=12 lines,
+/// e.g. `set -e` / `export PATH=...` + stacked `cargo` checks), while rejecting pipes, redirects,
+/// `||`, `;`, subshells, heredocs, control-flow blocks, line continuations, SSH, and tiny commands.
 pub(crate) fn maybe_rewrite_rtk(cmd: &str) -> Option<String> {
     let t = cmd.trim();
-    if t.is_empty() || t.contains('\n') || t.contains('\r') {
+    if t.is_empty() || t.contains('\r') {
         return None;
     }
     for banned in ["|", ">", "<", "||", ";", "$(", "`", "<<"] {
@@ -496,14 +500,96 @@ pub(crate) fn maybe_rewrite_rtk(cmd: &str) -> Option<String> {
             return None;
         }
     }
-    let segments = split_and_chains_unquoted(t)?;
+    if t.contains('\n') {
+        return maybe_rewrite_rtk_multiline(t);
+    }
+    let mut cwd: Option<std::path::PathBuf> = None;
+    let (rewritten, changed) = rewrite_and_chain_line(t, &mut cwd)?;
+    if changed {
+        Some(rewritten)
+    } else {
+        None
+    }
+}
+
+fn maybe_rewrite_rtk_multiline(t: &str) -> Option<String> {
+    let mut cwd: Option<std::path::PathBuf> = None;
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut non_empty = 0usize;
+    let mut rewritten_any = false;
+
+    for raw_line in t.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            out_lines.push(String::new());
+            continue;
+        }
+        non_empty += 1;
+        if non_empty > MAX_MULTILINE_LINES {
+            return None;
+        }
+        if trimmed.starts_with('#') {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+        // Fail open on backslash continuations or shell control-flow blocks.
+        if trimmed.ends_with('\\') || is_shell_control_flow_line(trimmed) {
+            return None;
+        }
+        // Pass through pure setup lines (`set -e`, `export ...`) without parsing as chains.
+        if trimmed.starts_with("set ") || trimmed.starts_with("export ") {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+        let (line_out, changed) = rewrite_and_chain_line(trimmed, &mut cwd)?;
+        if changed {
+            rewritten_any = true;
+            out_lines.push(line_out);
+        } else {
+            out_lines.push(raw_line.to_string());
+        }
+    }
+
+    if rewritten_any {
+        Some(out_lines.join("\n"))
+    } else {
+        None
+    }
+}
+
+fn is_shell_control_flow_line(trimmed: &str) -> bool {
+    if trimmed.contains('{') || trimmed.contains('}') {
+        return true;
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "if" | "then"
+            | "elif"
+            | "else"
+            | "fi"
+            | "for"
+            | "while"
+            | "until"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
+            | "function"
+    )
+}
+
+fn rewrite_and_chain_line(
+    line: &str,
+    cwd: &mut Option<std::path::PathBuf>,
+) -> Option<(String, bool)> {
+    let segments = split_and_chains_unquoted(line)?;
     if segments.is_empty()
         || segments.len() > MAX_CHAIN_SEGMENTS
         || segments.iter().any(|s| s.is_empty())
     {
         return None;
     }
-    let mut cwd: Option<std::path::PathBuf> = None;
     let mut rewritten_any = false;
     let mut out_segs: Vec<String> = Vec::with_capacity(segments.len());
     for seg in segments {
@@ -511,9 +597,9 @@ pub(crate) fn maybe_rewrite_rtk(cmd: &str) -> Option<String> {
             let dir_str = target.trim().trim_matches(|c| c == '"' || c == '\'');
             if !dir_str.is_empty() {
                 let p = Path::new(dir_str);
-                cwd = Some(if p.is_absolute() {
+                *cwd = Some(if p.is_absolute() {
                     p.to_path_buf()
-                } else if let Some(ref base) = cwd {
+                } else if let Some(ref base) = *cwd {
                     base.join(p)
                 } else {
                     p.to_path_buf()
@@ -529,11 +615,7 @@ pub(crate) fn maybe_rewrite_rtk(cmd: &str) -> Option<String> {
             out_segs.push(seg.to_string());
         }
     }
-    if rewritten_any {
-        Some(out_segs.join(" && "))
-    } else {
-        None
-    }
+    Some((out_segs.join(" && "), rewritten_any))
 }
 
 /// Split `&&` only outside single/double quotes (fails open with `None` on unbalanced quotes).
@@ -841,7 +923,12 @@ fn build_compact_map_hint(path: &Path) -> String {
     let mut out = format!("Symbol map ({} lines):\n", content.lines().count());
     for (ln, indent, sig) in syms {
         let pad = if indent > 0 { "  " } else { "" };
-        let entry = format!("L{ln}: {pad}{sig}\n");
+        // Collapse tabs/control chars so Antigravity 1.6.7+ approval/error prompts stay clean.
+        let clean_sig: String = sig
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let entry = format!("L{ln}: {pad}{}\n", clean_sig.trim());
         if out.len() + entry.len() > MAX_MAP_HINT_BYTES {
             out.push_str("... [run zing map for more]");
             break;
@@ -1594,18 +1681,20 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
-        // Create 4 code files of ~12 KB each (each under the 24 KB single-file limit, 48 KB total > 36 KB burst)
+        // Create 4 code files of ~14 KB each (each >=12 KB floor & <24 KB single-file limit; 56 KB total > 48 KB burst)
         let mut files = Vec::new();
         for idx in 0..4 {
             let f = tmp.join(format!("mod_{idx}.rs"));
             let mut src = String::new();
-            for j in 0..320 {
+            for j in 0..440 {
                 src.push_str(&format!("pub fn f_{idx}_{j}() -> usize {{ {j} }}\n"));
             }
-            assert!(src.len() > 10 * 1024 && src.len() < 20 * 1024);
+            assert!(src.len() >= 13 * 1024 && src.len() < 20 * 1024);
             fs::write(&f, src).unwrap();
             files.push(f);
         }
+        let tiny = tmp.join("tiny.rs");
+        fs::write(&tiny, "pub fn tiny() -> usize { 1 }\n").unwrap();
 
         let make_req = |p: &Path| {
             format!(
@@ -1615,7 +1704,7 @@ mod tests {
             )
         };
 
-        // First 3 files (~36 KB total) pass; 4th trips burst guard once with symbol map, then allows on retry
+        // First 3 files (~42 KB total) pass; 4th (~56 KB > 48 KB) trips burst guard once, then allows on retry
         assert_eq!(
             handle_pre_tool_use(make_req(&files[0]).as_bytes()),
             "{\"decision\":\"allow\"}"
@@ -1628,6 +1717,11 @@ mod tests {
             handle_pre_tool_use(make_req(&files[2]).as_bytes()),
             "{\"decision\":\"allow\"}"
         );
+        // Tiny files (<12 KB floor) must NEVER be burst-denied even when burst sum is near limit
+        assert_eq!(
+            handle_pre_tool_use(make_req(&tiny).as_bytes()),
+            "{\"decision\":\"allow\"}"
+        );
         let fourth = handle_pre_tool_use(make_req(&files[3]).as_bytes());
         assert!(fourth.contains("\"decision\":\"deny\""));
         assert!(fourth.contains("Unbounded read burst"));
@@ -1638,6 +1732,20 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rtk_rewrites_safe_multiline_blocks_and_skips_control_flow() {
+        let script = "set -e\nexport PATH=\"$HOME/.cargo/bin:$PATH\"\ncargo fmt --all -- --check\ncargo clippy --workspace --all-targets -- -D warnings\ncargo test --workspace";
+        assert_eq!(
+            maybe_rewrite_rtk(script).as_deref(),
+            Some("set -e\nexport PATH=\"$HOME/.cargo/bin:$PATH\"\ncargo fmt --all -- --check\nrtk cargo clippy --workspace --all-targets -- -D warnings\nrtk cargo test --workspace")
+        );
+        // Control-flow blocks and line continuations fail open
+        assert!(maybe_rewrite_rtk("for p in a b\ndo\ncargo test -p $p\ndone").is_none());
+        assert!(maybe_rewrite_rtk("if true\nthen\ncargo test\nfi").is_none());
+        assert!(maybe_rewrite_rtk("cargo test \\\n  --workspace").is_none());
+        assert!(maybe_rewrite_rtk("set -e\ncargo test | tail -n 20").is_none());
     }
 
     #[test]

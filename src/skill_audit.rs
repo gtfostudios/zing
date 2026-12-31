@@ -1581,10 +1581,12 @@ fn run_doctor(workspace: &Path, strict: bool, as_ai: bool, top: Option<usize>) -
     // Custom agents (.agents/agents/*.md + ~/.gemini/config/agents/*.md) validation
     let mut ws_agent_cnt = 0usize;
     let mut global_agent_cnt = 0usize;
+    let mut active_agent_tokens = 0usize;
     validate_custom_agents_dir(
         &root.join(".agents/agents"),
         ".agents/agents",
         &mut ws_agent_cnt,
+        &mut active_agent_tokens,
         &mut errs,
         &mut warns,
     );
@@ -1593,6 +1595,7 @@ fn run_doctor(workspace: &Path, strict: bool, as_ai: bool, top: Option<usize>) -
             &PathBuf::from(&home).join(".gemini/config/agents"),
             "~/.gemini/config/agents",
             &mut global_agent_cnt,
+            &mut active_agent_tokens,
             &mut errs,
             &mut warns,
         );
@@ -1653,7 +1656,7 @@ fn run_doctor(workspace: &Path, strict: bool, as_ai: bool, top: Option<usize>) -
                 .unwrap_or(4096.0);
             if mb >= warn_mb {
                 warns.push(format!(
-                    "~/.gemini/antigravity-cli/brain uses {gb:.2} GB across {conv_cnt} conversations; run `agy conversations compact` or `agy conversations clean --older-than 30d --keep-recent 50 --dry-run`"
+                    "~/.gemini/antigravity-cli/brain uses {gb:.2} GB across {conv_cnt} conversations; run `agy conversations compact` or `agy conversations clean --hidden --older-than 7d --dry-run` / `agy conversations clean --older-than 30d --keep-recent 50 --dry-run`"
                 ));
             }
         }
@@ -1697,14 +1700,26 @@ fn run_doctor(workspace: &Path, strict: bool, as_ai: bool, top: Option<usize>) -
     let inv = crate::plugins::discover_inventory(&root);
     let mcp_count = inv.mcp_servers.len();
     let mcp_est_tokens = inv.estimated_mcp_budget_tokens();
-    let combined_custom_tokens = router_tokens + mcp_est_tokens;
-    if mcp_count > 0 && combined_custom_tokens > 19_000 && router_tokens <= 19_000 {
+    // AGY 1.6.7+: subagent:false agents are omitted from the system prompt and 20,000t budget.
+    let combined_custom_tokens = router_tokens + active_agent_tokens + mcp_est_tokens;
+    let agent_note = if active_agent_tokens > 0 {
+        format!(" + active agents (~{active_agent_tokens}t)")
+    } else {
+        String::new()
+    };
+    if (mcp_count > 0 || active_agent_tokens > 0)
+        && combined_custom_tokens > 19_000
+        && router_tokens <= 19_000
+    {
         errs.push(format!(
-            "Combined skill ({router_tokens}t) + {mcp_count} MCP servers (~{mcp_est_tokens}t est.) = ~{combined_custom_tokens}t / 20000t risks skill eviction (skills evict before MCP tools)"
+            "Combined skill ({router_tokens}t){agent_note} + {mcp_count} MCP servers (~{mcp_est_tokens}t est.) = ~{combined_custom_tokens}t / 20000t risks skill eviction (skills evict before MCP tools)"
         ));
-    } else if mcp_count > 0 && combined_custom_tokens > 14_000 && router_tokens <= 14_000 {
+    } else if (mcp_count > 0 || active_agent_tokens > 0)
+        && combined_custom_tokens > 14_000
+        && router_tokens <= 14_000
+    {
         warns.push(format!(
-            "Combined skill ({router_tokens}t) + {mcp_count} MCP servers (~{mcp_est_tokens}t est.) = ~{combined_custom_tokens}t / 20000t exceeds 70% threshold (skills evict before MCP tools)"
+            "Combined skill ({router_tokens}t){agent_note} + {mcp_count} MCP servers (~{mcp_est_tokens}t est.) = ~{combined_custom_tokens}t / 20000t exceeds 70% threshold (skills evict before MCP tools)"
         ));
     }
     warns.extend(inv.mcp_runtime_warnings());
@@ -2433,6 +2448,12 @@ fn validate_agy_hooks_json_str(raw: &str, label: &str) -> Vec<String> {
     };
 
     for (hook_name, spec) in &top_entries {
+        if matches!(hook_name.as_str(), "entries" | "exclude" | "inherits") {
+            errs.push(format!(
+                "{label}: top-level '{hook_name}' is a path-manifest key not supported by hooks.json (hooks.json maps '<hook-name>' -> event config; share hooks via plugins instead)"
+            ));
+            continue;
+        }
         let JsonVal::Obj(spec_fields) = spec else {
             errs.push(format!(
                 "{label}['{hook_name}']: must map to an event configuration object"
@@ -2684,24 +2705,25 @@ fn validate_custom_agent_str(
     label: &str,
     errs: &mut Vec<String>,
     warns: &mut Vec<String>,
-) {
+) -> usize {
     let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let Some(rest) = text
         .strip_prefix("---\n")
         .or_else(|| text.strip_prefix("---\r\n"))
     else {
         errs.push(format!("{label}: missing YAML frontmatter (--- ... ---)"));
-        return;
+        return 0;
     };
     let Some((yaml, _body)) = rest
         .split_once("\n---")
         .map(|(y, after)| (y, after.trim_start_matches(['\r', '\n'])))
     else {
         errs.push(format!("{label}: unterminated YAML frontmatter"));
-        return;
+        return 0;
     };
 
     let mut name = String::new();
+    let mut desc_buf = String::new();
     let mut has_desc = false;
     let mut subagent_enabled = true;
     let mut exclude_defaults = false;
@@ -2720,6 +2742,10 @@ fn validate_custom_agent_str(
             if indented {
                 if !trimmed.is_empty() {
                     has_desc = true;
+                    if !desc_buf.is_empty() {
+                        desc_buf.push(' ');
+                    }
+                    desc_buf.push_str(trimmed);
                 }
                 continue;
             }
@@ -2752,8 +2778,12 @@ fn validate_custom_agent_str(
             "description" => {
                 if matches!(val, "" | ">-" | ">" | "|" | "|-") {
                     in_desc_fold = true;
-                } else if !val.trim_matches(['"', '\'']).is_empty() {
-                    has_desc = true;
+                } else {
+                    let clean = val.trim_matches(['"', '\'']);
+                    if !clean.is_empty() {
+                        has_desc = true;
+                        desc_buf.push_str(clean);
+                    }
                 }
             }
             "subagent" => subagent_enabled = val == "true",
@@ -2833,12 +2863,19 @@ fn validate_custom_agent_str(
             "{label}: excludeDefaultComponents: true with subagent: true omits 'send_message' (subagent cannot reply unless 'send_message' is in tools or 'subagent: false' is set)"
         ));
     }
+    // Return system-prompt router token estimate only when subagent is enabled (AGY 1.6.7+).
+    if subagent_enabled {
+        (name.len() + desc_buf.len()).div_ceil(4) + 8
+    } else {
+        0
+    }
 }
 
 fn validate_custom_agents_dir(
     dir: &Path,
     label_prefix: &str,
     count: &mut usize,
+    active_tokens: &mut usize,
     errs: &mut Vec<String>,
     warns: &mut Vec<String>,
 ) {
@@ -2863,7 +2900,9 @@ fn validate_custom_agents_dir(
                 .to_string_lossy();
             let lbl = format!("{label_prefix}/{fname}");
             match fs::read_to_string(&md_path) {
-                Ok(raw) => validate_custom_agent_str(&raw, &lbl, errs, warns),
+                Ok(raw) => {
+                    *active_tokens += validate_custom_agent_str(&raw, &lbl, errs, warns);
+                }
                 Err(e) => errs.push(format!("{lbl}: failed reading file ({e})")),
             }
         }
@@ -3021,9 +3060,50 @@ fn audit_cli_settings_hygiene(
     let Ok(raw) = fs::read_to_string(settings_path) else {
         return;
     };
-    let Ok(JsonVal::Obj(top)) = parse_mini_json(&raw) else {
+    audit_cli_settings_hygiene_str(&raw, errs, warns);
+}
+
+fn audit_cli_settings_hygiene_str(raw: &str, errs: &mut Vec<String>, warns: &mut Vec<String>) {
+    let Ok(JsonVal::Obj(top)) = parse_mini_json(raw) else {
         return;
     };
+    // Guard against invalid schema keys (e.g. `terminalTitle`) that make AGY quarantine settings.json.
+    for (k, v) in &top {
+        if k == "terminalTitle" {
+            errs.push(
+                "~/.gemini/antigravity-cli/settings.json: invalid key 'terminalTitle' causes Antigravity CLI to quarantine settings.json; use 'title' instead".to_string(),
+            );
+        } else if k == "statusLine" || k == "title" {
+            match v {
+                JsonVal::Bool(_) => warns.push(format!(
+                    "~/.gemini/antigravity-cli/settings.json: '{k}' should be an object ({{\"type\":\"command\",\"command\":\"...\"}}), not a boolean"
+                )),
+                JsonVal::Obj(obj) => {
+                    let enabled = obj
+                        .iter()
+                        .find(|(fk, _)| fk == "enabled")
+                        .and_then(|(_, fv)| match fv {
+                            JsonVal::Bool(b) => Some(*b),
+                            _ => None,
+                        })
+                        .unwrap_or(true);
+                    let empty_cmd = obj
+                        .iter()
+                        .find(|(fk, _)| fk == "command")
+                        .is_none_or(|(_, fv)| match fv {
+                            JsonVal::Str(s) => s.trim().is_empty(),
+                            _ => true,
+                        });
+                    if enabled && empty_cmd {
+                        warns.push(format!(
+                            "~/.gemini/antigravity-cli/settings.json: '{k}' has an empty 'command' (remove the block or set enabled: false)"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let Some((_, JsonVal::Obj(perms))) = top.iter().find(|(k, _)| k == "permissions") else {
         return;
     };
@@ -3201,6 +3281,59 @@ mod tests {
         assert!(errs2
             .iter()
             .any(|e| e.contains("takes flat handler objects")));
+
+        let manifest_keys = r#"{"entries": [{"path": "./a"}], "inherits": []}"#;
+        let errs3 = validate_agy_hooks_json_str(manifest_keys, ".agents/hooks.json");
+        assert!(errs3.iter().any(|e| e.contains("path-manifest key")));
+    }
+
+    #[test]
+    fn audits_cli_settings_title_and_statusline_schema() {
+        let mut errs = Vec::new();
+        let mut warns = Vec::new();
+        audit_cli_settings_hygiene_str(
+            r#"{"terminalTitle":{"type":"command","command":"zing statusline --title"},"statusLine":{"type":"command","command":""},"title":true}"#,
+            &mut errs,
+            &mut warns,
+        );
+        assert!(errs.iter().any(|e| e.contains("terminalTitle")));
+        assert!(warns
+            .iter()
+            .any(|w| w.contains("'statusLine' has an empty")));
+        assert!(warns
+            .iter()
+            .any(|w| w.contains("'title' should be an object")));
+
+        let mut errs_ok = Vec::new();
+        let mut warns_ok = Vec::new();
+        audit_cli_settings_hygiene_str(
+            r#"{"statusLine":{"type":"command","command":"zing statusline"},"title":{"type":"command","command":"zing statusline --title"}}"#,
+            &mut errs_ok,
+            &mut warns_ok,
+        );
+        assert!(errs_ok.is_empty());
+        assert!(warns_ok.is_empty());
+    }
+
+    #[test]
+    fn custom_agent_budget_excludes_subagent_false() {
+        let mut errs = Vec::new();
+        let mut warns = Vec::new();
+        let active = validate_custom_agent_str(
+            "---\nname: helper\ndescription: Helps audit code quickly.\nsubagent: true\n---\nBody\n",
+            "helper.md",
+            &mut errs,
+            &mut warns,
+        );
+        let omitted = validate_custom_agent_str(
+            "---\nname: main-only\ndescription: Runs only as main agent.\nsubagent: false\n---\nBody\n",
+            "main-only.md",
+            &mut errs,
+            &mut warns,
+        );
+        assert!(errs.is_empty());
+        assert!(active > 0);
+        assert_eq!(omitted, 0);
     }
 
     #[test]

@@ -49,9 +49,19 @@ struct TraceSummary {
     tool_counts: BTreeMap<String, usize>,
     run_cmd_total: usize,
     hybrid_cmd_hits: usize,
+    read_calls_total: usize,
+    read_calls_bounded: usize,
     dup_exact_reads: usize,
     edit_calls: usize,
     edit_errors: usize,
+    read_deny_code: usize,
+    read_deny_burst: usize,
+    read_deny_steplog: usize,
+    stop_guard_nudges: usize,
+    ctx_guard_b2: usize,
+    rtk_hook_rewrites: usize,
+    zing_cli_calls: usize,
+    zing_ai_calls: usize,
     cmd_families: BTreeSet<String>,
     llm_latencies_s: Vec<u64>,
     cycle_latencies_s: Vec<u64>,
@@ -434,9 +444,19 @@ fn run_fleet_digest(brain_dir: &Path, days: u64, top_n: usize, json_out: bool) -
     let mut bust_unknown_tok = 0u64;
     let mut run_cmds = 0usize;
     let mut hybrid_hits = 0usize;
+    let mut read_total = 0usize;
+    let mut read_bounded = 0usize;
     let mut dup_reads = 0usize;
     let mut edit_calls = 0usize;
     let mut edit_errs = 0usize;
+    let mut read_deny_code = 0usize;
+    let mut read_deny_burst = 0usize;
+    let mut read_deny_steplog = 0usize;
+    let mut stop_guard_nudges = 0usize;
+    let mut ctx_guard_b2 = 0usize;
+    let mut rtk_hook_rewrites = 0usize;
+    let mut zing_cli_calls = 0usize;
+    let mut zing_ai_calls = 0usize;
 
     let mut models: BTreeMap<String, usize> = BTreeMap::new();
     let mut cmd_session_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -467,9 +487,19 @@ fn run_fleet_digest(brain_dir: &Path, days: u64, top_n: usize, json_out: bool) -
         bust_unknown_tok += s.bust_unknown_tokens;
         run_cmds += s.run_cmd_total;
         hybrid_hits += s.hybrid_cmd_hits;
+        read_total += s.read_calls_total;
+        read_bounded += s.read_calls_bounded;
         dup_reads += s.dup_exact_reads;
         edit_calls += s.edit_calls;
         edit_errs += s.edit_errors;
+        read_deny_code += s.read_deny_code;
+        read_deny_burst += s.read_deny_burst;
+        read_deny_steplog += s.read_deny_steplog;
+        stop_guard_nudges += s.stop_guard_nudges;
+        ctx_guard_b2 += s.ctx_guard_b2;
+        rtk_hook_rewrites += s.rtk_hook_rewrites;
+        zing_cli_calls += s.zing_cli_calls;
+        zing_ai_calls += s.zing_ai_calls;
         total_active_secs = total_active_secs.saturating_add(s.active_secs);
         all_llm_s.extend_from_slice(&s.llm_latencies_s);
         all_cycle_s.extend_from_slice(&s.cycle_latencies_s);
@@ -521,6 +551,9 @@ fn run_fleet_digest(brain_dir: &Path, days: u64, top_n: usize, json_out: bool) -
     let cache_pct = 100.0 * cache_tok as f64 / total_all_in as f64;
     let hybrid_pct = 100.0 * hybrid_hits as f64 / run_cmds.max(1) as f64;
     let edit_err_pct = 100.0 * edit_errs as f64 / edit_calls.max(1) as f64;
+    let bounded_read_pct = 100.0 * read_bounded as f64 / read_total.max(1) as f64;
+    let read_deny_total = read_deny_code + read_deny_burst + read_deny_steplog;
+    let zing_ai_pct = 100.0 * zing_ai_calls as f64 / zing_cli_calls.max(1) as f64;
 
     let label_days = if days == 0 {
         "all".to_string()
@@ -559,7 +592,7 @@ fn run_fleet_digest(brain_dir: &Path, days: u64, top_n: usize, json_out: bool) -
             .join(",");
         let _ = writeln!(
             w,
-            "{{\"window\":\"{label_days}\",\"sessions\":{n_sess},\"user_turns\":{user_turns},\"planner_calls\":{planner_calls},\"uncached_in\":{in_tok},\"cache_read\":{cache_tok},\"output_tokens\":{out_tok},\"turn1_ctx_p50\":{},\"turn1_ctx_p90\":{},\"peak_ctx_p25\":{},\"peak_ctx_p50\":{},\"peak_ctx_p75\":{},\"peak_ctx_p90\":{},\"peak_ctx_max\":{},\"cache_busts\":{{\"total\":{cache_busts},\"tokens\":{cache_bust_tok},\"model_switch\":{bust_model_switch},\"model_switch_tokens\":{bust_model_switch_tok},\"ctx_drop\":{bust_ctx_drop},\"ctx_drop_tokens\":{bust_ctx_drop_tok},\"idle_gap\":{bust_idle_gap},\"idle_gap_tokens\":{bust_idle_gap_tok},\"prefix_shift\":{bust_prefix_shift},\"prefix_shift_tokens\":{bust_prefix_shift_tok},\"unknown\":{bust_unknown},\"unknown_tokens\":{bust_unknown_tok}}},\"hybrid_cmds\":{hybrid_hits},\"run_cmds\":{run_cmds},\"dup_reads\":{dup_reads},\"edit_errs\":{edit_errs},\"edit_calls\":{edit_calls},\"models\":{{{models_json}}},\"candidates\":[{cands_json}],\"speed\":{{\"llm_n\":{llm_n},\"llm_p50_s\":{llm_p50_s},\"llm_p90_s\":{llm_p90_s},\"llm_avg_s\":{llm_avg_s:.2},\"cycle_p50_s\":{cycle_p50_s},\"cycle_avg_s\":{cycle_avg_s:.2},\"active_hours\":{active_hours:.2}}},\"rtk_hook\":{{\"commands\":{},\"input_tokens\":{},\"output_tokens\":{},\"saved_tokens\":{},\"savings_pct\":{rtk_savings_pct:.1}}}}}",
+            "{{\"window\":\"{label_days}\",\"sessions\":{n_sess},\"user_turns\":{user_turns},\"planner_calls\":{planner_calls},\"uncached_in\":{in_tok},\"cache_read\":{cache_tok},\"output_tokens\":{out_tok},\"turn1_ctx_p50\":{},\"turn1_ctx_p90\":{},\"peak_ctx_p25\":{},\"peak_ctx_p50\":{},\"peak_ctx_p75\":{},\"peak_ctx_p90\":{},\"peak_ctx_max\":{},\"cache_busts\":{{\"total\":{cache_busts},\"tokens\":{cache_bust_tok},\"model_switch\":{bust_model_switch},\"model_switch_tokens\":{bust_model_switch_tok},\"ctx_drop\":{bust_ctx_drop},\"ctx_drop_tokens\":{bust_ctx_drop_tok},\"idle_gap\":{bust_idle_gap},\"idle_gap_tokens\":{bust_idle_gap_tok},\"prefix_shift\":{bust_prefix_shift},\"prefix_shift_tokens\":{bust_prefix_shift_tok},\"unknown\":{bust_unknown},\"unknown_tokens\":{bust_unknown_tok}}},\"hybrid_cmds\":{hybrid_hits},\"run_cmds\":{run_cmds},\"dup_reads\":{dup_reads},\"edit_errs\":{edit_errs},\"edit_calls\":{edit_calls},\"models\":{{{models_json}}},\"candidates\":[{cands_json}],\"speed\":{{\"llm_n\":{llm_n},\"llm_p50_s\":{llm_p50_s},\"llm_p90_s\":{llm_p90_s},\"llm_avg_s\":{llm_avg_s:.2},\"cycle_p50_s\":{cycle_p50_s},\"cycle_avg_s\":{cycle_avg_s:.2},\"active_hours\":{active_hours:.2}}},\"rtk_hook\":{{\"commands\":{},\"input_tokens\":{},\"output_tokens\":{},\"saved_tokens\":{},\"savings_pct\":{rtk_savings_pct:.1}}},\"zing_roi\":{{\"reads_bounded\":{read_bounded},\"reads_total\":{read_total},\"read_deny_code\":{read_deny_code},\"read_deny_burst\":{read_deny_burst},\"read_deny_steplog\":{read_deny_steplog},\"stop_guard_nudges\":{stop_guard_nudges},\"ctx_guard_b2\":{ctx_guard_b2},\"rtk_hook_rewrites\":{rtk_hook_rewrites},\"zing_cli_calls\":{zing_cli_calls},\"zing_ai_calls\":{zing_ai_calls}}}}}",
             pct_u64(&first_ctxs, 50),
             pct_u64(&first_ctxs, 90),
             pct_u64(&peak_ctxs, 25),
@@ -621,6 +654,12 @@ fn run_fleet_digest(brain_dir: &Path, days: u64, top_n: usize, json_out: bool) -
             w,
             "  RTK hook: {} cmds ({} -> {} tok, -{rtk_savings_pct:.1}%, {}t saved)",
             rtk.commands, rtk.input_tokens, rtk.output_tokens, rtk.saved_tokens
+        );
+    }
+    if read_total > 0 || read_deny_total > 0 || stop_guard_nudges > 0 || zing_cli_calls > 0 {
+        let _ = writeln!(
+            w,
+            "  Zing ROI: reads={read_bounded}/{read_total} bounded ({bounded_read_pct:.1}%) | read_guard={read_deny_total} (code={read_deny_code} burst={read_deny_burst} log={read_deny_steplog}) | stop_guard={stop_guard_nudges} | ctx_b2={ctx_guard_b2} | rtk_rewrites={rtk_hook_rewrites} | zing_ai={zing_ai_calls}/{zing_cli_calls} ({zing_ai_pct:.1}%)"
         );
     }
 
@@ -989,6 +1028,14 @@ fn process_jsonl_line(
         b"CHECKPOINT" => {
             state.awaiting_first_tool_ts = None;
         }
+        b"SYSTEM_MESSAGE" => {
+            if find_bytes(line, b"Uncommitted changes remain in files you edited").is_some() {
+                sum.stop_guard_nudges += 1;
+            }
+            if find_bytes(line, b"[zing] Context ~").is_some() {
+                sum.ctx_guard_b2 += 1;
+            }
+        }
         b"PLANNER_RESPONSE" => {
             sum.planner_calls += 1;
             state.awaiting_first_tool_ts = None;
@@ -1100,6 +1147,23 @@ fn process_jsonl_line(
 
             let exit_nonzero = find_json_i64(line, b"\"exit_code\"").is_some_and(|c| c != 0);
             let is_err_status = status == b"ERROR" || status == b"CANCELED";
+            if find_bytes(
+                content_slice,
+                b"A pre-tool hook changed the arguments of this tool call before it ran. Changed: CommandLine.",
+            )
+            .is_some()
+            {
+                sum.rtk_hook_rewrites += 1;
+            }
+            if is_err_status && find_bytes(line, b"tool call denied by pre-tool hook:").is_some() {
+                if find_bytes(line, b"(>24 KB) with no StartLine/EndLine").is_some() {
+                    sum.read_deny_code += 1;
+                } else if find_bytes(line, b"Unbounded read burst reached").is_some() {
+                    sum.read_deny_burst += 1;
+                } else if find_bytes(line, b"Step output log is ").is_some() {
+                    sum.read_deny_steplog += 1;
+                }
+            }
             if is_edit && (is_err_status || exit_nonzero) {
                 sum.edit_errors += 1;
             }
@@ -1168,19 +1232,26 @@ fn extract_tool_calls_fast(
         if name == "run_command" {
             sum.run_cmd_total += 1;
             if let Some(cmd_raw) = find_json_str_slice(obj, b"\"CommandLine\"") {
-                let cmd_s = unescape_json_preview(cmd_raw, 120);
+                let cmd_s = unescape_json_preview(cmd_raw, 240);
                 if contains_hybrid_tool(&cmd_s) {
                     sum.hybrid_cmd_hits += 1;
                 }
+                let (z_calls, z_ai) = count_zing_cli_calls(&cmd_s);
+                sum.zing_cli_calls += z_calls;
+                sum.zing_ai_calls += z_ai;
                 let fam = classify_cmd_family(&cmd_s);
                 sum.cmd_families.insert(fam);
                 preview = truncate_chars(&cmd_s, 58);
             }
         } else if name == "read_file" {
+            sum.read_calls_total += 1;
             let p_raw = find_json_str_slice(obj, b"\"Path\"").unwrap_or(b"");
             let p_s = unescape_json_preview(p_raw, 180);
             let sl = find_json_u64(obj, b"\"StartLine\"").unwrap_or(0);
             let el = find_json_u64(obj, b"\"EndLine\"").unwrap_or(0);
+            if sl > 0 || el > 0 {
+                sum.read_calls_bounded += 1;
+            }
             let rkey = format!("{p_s}:{sl}:{el}");
             if !p_s.is_empty() && !seen_reads.insert(rkey) {
                 sum.dup_exact_reads += 1;
@@ -1216,6 +1287,71 @@ fn extract_tool_calls_fast(
 fn contains_hybrid_tool(cmd: &str) -> bool {
     cmd.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
         .any(|tok| matches!(tok, "zing" | "gfast" | "rtk" | "wa"))
+}
+
+/// Counts genuine `zing <subcmd>` invocations and how many passed `--ai`.
+fn count_zing_cli_calls(cmd: &str) -> (usize, usize) {
+    let mut calls = 0usize;
+    let mut ai = 0usize;
+    for chunk in cmd
+        .split(['\n', ';'])
+        .flat_map(|s| s.split("&&"))
+        .flat_map(|s| s.split("||"))
+    {
+        let mut toks = chunk.split_whitespace();
+        let mut bin = toks.next();
+        while let Some(t) = bin {
+            if t.contains('=') && !t.starts_with('-') {
+                bin = toks.next();
+            } else {
+                break;
+            }
+        }
+        let Some(first) = bin else {
+            continue;
+        };
+        let base = first.rsplit('/').next().unwrap_or(first);
+        if base != "zing" && base != "gfast" {
+            continue;
+        }
+        let Some(sub) = toks.next() else {
+            continue;
+        };
+        if matches!(
+            sub,
+            "map"
+                | "slice"
+                | "impact"
+                | "batch"
+                | "check"
+                | "verify"
+                | "wait"
+                | "offload"
+                | "kb"
+                | "libs"
+                | "hook"
+                | "tools"
+                | "update"
+                | "diff-context"
+                | "code-audit"
+                | "sql-lint"
+                | "sec-audit"
+                | "plugins"
+                | "env-audit"
+                | "skill-audit"
+                | "snap"
+                | "trace-digest"
+                | "php"
+                | "flutter-audit"
+                | "statusline"
+        ) {
+            calls += 1;
+            if toks.any(|t| t == "--ai") {
+                ai += 1;
+            }
+        }
+    }
+    (calls, ai)
 }
 
 fn classify_cmd_family(cmd: &str) -> String {
@@ -1585,5 +1721,27 @@ mod tests {
         let all = parse_rtk_daily_json(sample, None).unwrap();
         assert_eq!(all.commands, 73);
         assert_eq!(all.saved_tokens, 24_937);
+    }
+
+    #[test]
+    fn tracks_zing_hook_roi_and_ai_adoption() {
+        let lines = vec![
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","model":"m1","input_tokens":10000,"cache_read_tokens":0,"tool_calls":[{"name":"read_file","args":{"Path":"a.rs","StartLine":1,"EndLine":50}},{"name":"read_file","args":{"Path":"b.rs"}},{"name":"run_command","args":{"CommandLine":"zing kb search --ai \"simd\" && zing libs show dinkydb"}}]}"#.to_string(),
+            r#"{"step_index":2,"type":"GENERIC","status":"DONE","content":"ok"}"#.to_string(),
+            r#"{"step_index":3,"type":"GENERIC","status":"ERROR","error":"tool call denied by pre-tool hook: File is 30 KB (>24 KB) with no StartLine/EndLine."}"#.to_string(),
+            r#"{"step_index":4,"type":"GENERIC","status":"DONE","content":"A pre-tool hook changed the arguments of this tool call before it ran. Changed: CommandLine.\nok"}"#.to_string(),
+            r#"{"step_index":5,"type":"SYSTEM_MESSAGE","content":"[zing] Context ~205k. Finish current atomic step."}"#.to_string(),
+            r#"{"step_index":6,"type":"SYSTEM_MESSAGE","content":"Uncommitted changes remain in files you edited (src/lib.rs)."}"#.to_string(),
+        ];
+        let s = analyze_transcript_lines(lines);
+        assert_eq!(s.read_calls_total, 2);
+        assert_eq!(s.read_calls_bounded, 1);
+        assert_eq!(s.read_deny_code, 1);
+        assert_eq!(s.read_deny_burst, 0);
+        assert_eq!(s.rtk_hook_rewrites, 1);
+        assert_eq!(s.ctx_guard_b2, 1);
+        assert_eq!(s.stop_guard_nudges, 1);
+        assert_eq!(s.zing_cli_calls, 2);
+        assert_eq!(s.zing_ai_calls, 1);
     }
 }

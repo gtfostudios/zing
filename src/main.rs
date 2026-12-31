@@ -103,7 +103,7 @@ SUBCOMMANDS:
   kb            Token-lean Markdown knowledge-base index (pluggable backend_cmd, BM25, 0-tok harvest)
   libs          Library registry, mentor cards, stack blueprints, vendoring, drift & leak/hygiene checks
   snap          Print workspace/git snapshot (--hook emits 0-token micro-pulse when clean)
-  statusline    Sub-2ms Antigravity CLI statusLine/terminalTitle renderer (quota_bucket + ctx + git)
+  statusline    Sub-2ms Antigravity CLI statusLine/title renderer (quota_bucket + ctx + git)
   hook          Sub-2ms Antigravity lifecycle hooks (session-start, pre-invocation, pre-tool-use, post-tool-use, stop)
   tools         List built-in companion CLIs and user tools.toml entries (--check checks releases)
   update        Check 24h cached GitHub release tag and show upgrade command (--apply standalone only)

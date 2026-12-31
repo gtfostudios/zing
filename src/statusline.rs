@@ -1,4 +1,4 @@
-//! Sub-2ms Antigravity CLI `statusLine` and `terminalTitle` renderer (`zing statusline`).
+//! Sub-2ms Antigravity CLI `statusLine` and `title` renderer (`zing statusline`).
 //!
 //! Consumes the live JSON payload piped by Antigravity CLI (`1.6.5+`, including `model.quota_bucket`)
 //! and emits a single compact line (full, `--stack`, or plain `--title`). Always fails open with
@@ -62,7 +62,7 @@ pub fn run(args: &[String]) -> ExitCode {
             "-h" | "--help" => {
                 eprintln!(
                     "Usage: zing statusline [--stack | --title] [--no-color] [--no-git]\n\
-                     Reads Antigravity CLI statusLine/terminalTitle JSON from stdin."
+                     Reads Antigravity CLI statusLine/title JSON from stdin."
                 );
                 return ExitCode::SUCCESS;
             }
