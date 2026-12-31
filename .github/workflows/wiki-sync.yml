@@ -1,0 +1,47 @@
+name: Sync GitHub Wiki
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "docs/wiki/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check human-voice style gate on docs/wiki
+        run: |
+          if grep -rnE '—|–|·| - |seamless|effortless|battle-tested|out of the box|dramatically|robust|powerful|comprehensive|leverage|delve|game-changer|superpower' docs/wiki/; then
+            echo "Style gate failed: remove dashes or filler terms from docs/wiki/"
+            exit 1
+          fi
+
+      - name: Mirror docs/wiki to GitHub Wiki
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          WIKI_URL="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.wiki.git"
+          if ! git ls-remote "$WIKI_URL" >/dev/null 2>&1; then
+            echo "::notice::GitHub Wiki repository is not initialized yet. Create one initial page at https://github.com/${{ github.repository }}/wiki/_new and re-run this workflow."
+            exit 0
+          fi
+          git clone "$WIKI_URL" /tmp/wiki-repo
+          find /tmp/wiki-repo -maxdepth 1 -type f -name '*.md' -delete
+          cp -r docs/wiki/*.md /tmp/wiki-repo/
+          cd /tmp/wiki-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Wiki is already up to date."
+          else
+            git commit -m "docs(wiki): sync from ${{ github.sha }}"
+            git push origin HEAD
+          fi
