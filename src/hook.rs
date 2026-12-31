@@ -328,8 +328,12 @@ fn read_latest_context_info(path: &Path) -> Option<(u64, bool)> {
         let cache = extract_json_u64_bytes(line, b"\"cache_read_tokens\"").unwrap_or(0);
         let total = inp.saturating_add(cache);
         if total > 0 {
-            let is_orch = contains_ascii_ci(line, b"orchestrator")
-                || contains_ascii_ci(line, b"flash-worker");
+            // Inspect only the `"model"` JSON field so prose mentioning "orchestrator" never false-triggers.
+            let is_orch = extract_json_str_bytes(line, b"\"model\"")
+                .map(|m| {
+                    contains_ascii_ci(m, b"orchestrator") || contains_ascii_ci(m, b"flash-worker")
+                })
+                .unwrap_or(false);
             return Some((total, is_orch));
         }
     }
@@ -346,6 +350,47 @@ fn contains_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> bool {
             .zip(needle_lower)
             .all(|(a, b)| a.to_ascii_lowercase() == *b)
     })
+}
+
+fn extract_json_str_bytes<'a>(line: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut offset = 0;
+    while offset + key.len() < line.len() {
+        let rel = line[offset..].windows(key.len()).position(|w| w == key)?;
+        let pos = offset + rel;
+        offset = pos + key.len();
+        // Skip escaped occurrences inside JSON string values (e.g. `\"model\"`).
+        if pos > 0 && line[pos - 1] == b'\\' {
+            continue;
+        }
+        let mut i = offset;
+        while i < line.len() && matches!(line[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= line.len() || line[i] != b':' {
+            continue;
+        }
+        i += 1;
+        while i < line.len() && matches!(line[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= line.len() || line[i] != b'"' {
+            continue;
+        }
+        i += 1;
+        let start = i;
+        while i < line.len() {
+            if line[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if line[i] == b'"' {
+                return Some(&line[start..i]);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    None
 }
 
 fn extract_json_u64_bytes(line: &[u8], key: &[u8]) -> Option<u64> {
@@ -1603,7 +1648,7 @@ mod tests {
         let std_tr = std_dir.join("transcript.jsonl");
         fs::write(
             &std_tr,
-            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":60000,"cache_read_tokens":100000}
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":60000,"cache_read_tokens":100000,"content":"Discussed Orchestrator and \"model\":\"orchestrator-neon\" in prose."}
 "#,
         )
         .unwrap();
@@ -1616,6 +1661,13 @@ mod tests {
         assert!(!std_out.contains("(Orchestrator)"));
         assert!(std_out.contains("\"systemMessage\":\"\""));
         assert!(std_out.contains("Consider `/compact` soon"));
+
+        // Escaped `\"model\":\"orchestrator\"` before the real `"model"` key must also be ignored.
+        let escaped_line = br#"{"type":"PLANNER_RESPONSE","content":"example \"model\":\"orchestrator-neon\"","model":"gemini-4-neon-high"}"#;
+        assert_eq!(
+            extract_json_str_bytes(escaped_line, b"\"model\""),
+            Some(&b"gemini-4-neon-high"[..])
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
