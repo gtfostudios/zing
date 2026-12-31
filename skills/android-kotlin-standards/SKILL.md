@@ -13,7 +13,8 @@ description: >-
 
 | Concern | Required Android Standard | Forbidden |
 | :--- | :--- | :--- |
-| UI & state | Stateless `@Composable` hoisting events (`onAction`) up and collecting `StateFlow` via `collectAsStateWithLifecycle()`; stable `LazyColumn` `key = { it.id }` + `contentType`; M3 tonal `surfaceContainerLow` -> `surfaceContainerHigh` ladder | Passing `ViewModel` or `Context` into leaf composables; `GlobalScope` coroutines; unkeyed dynamic lists |
+| UI & state | Stateless `@Composable` hoisting events (`onAction`) up and collecting `StateFlow` via `collectAsStateWithLifecycle()`; stable `LazyColumn` `key = { it.id }` + `contentType` | Passing `ViewModel` or `Context` into leaf composables; `GlobalScope` coroutines; unkeyed dynamic lists |
+| Visual system (default) | **Mobile Dark Zinc** OLED standard ([references/mobile-dark-zinc-ui.md](references/mobile-dark-zinc-ui.md)): `#000000` canvas, `#121214` `20dp` grouped cards + `1dp` `#242428` borders, `#1F1F23` inset dividers, `#2563EB`/`#3B82F6` primary & switches, `#4ADE80` status dots, `#DC2626` destructive only, non-wrapping `>=46dp` buttons | Nested cards inside cards; blue-slate canvas tints; brown/yellow/amber accents; wrapping action button text |
 | Edge-to-edge, insets & predictive back (SDK 35+) | `enableEdgeToEdge()` in `onCreate()`, `Scaffold` `innerPadding`, `WindowInsets.safeDrawing` / `.imePadding()`, `LazyColumn(contentPadding = WindowInsets.navigationBars.asPaddingValues())`, `android:enableOnBackInvokedCallback="true"` (see [references/compose-ui-gestures-insets.md](references/compose-ui-gestures-insets.md)) | Hardcoded status/nav bar heights; clipping lists above translucent nav bars; unconditional `BackHandler(true)` breaking predictive-back swipe previews |
 | Touch targets, gestures & a11y | `>=48x48dp` interactive bounds (`Modifier.minimumInteractiveComponentSize()`, `>=8dp` target gap); keep horizontal drag targets clear of left/right system-back gesture edges; `semantics(mergeDescendants = true)` on composite rows | Sub-`48dp` unpadded icon taps; buttons flush under bottom gesture bar; missing `contentDescription` on actionable icons |
 | Background / network / DB | `viewModelScope` + `Dispatchers.IO` repositories; Room (`WAL` + explicit `Migration(a,b)`); WorkManager / ForegroundService for deferrable or ongoing work | Main-thread disk/network I/O or `fallbackToDestructiveMigration()` in production |
@@ -28,5 +29,6 @@ description: >-
 ## 3. Verification Gate
 ```bash
 ./gradlew assembleDebug lintDebug testDebugUnitTest --build-cache
-# When configured: detekt / ktlintCheck
+# When papz-mobile is installed and a dev phone/emulator is online (see `papz-mobile` skill):
+# papz-mobile install <apk> --grant-permissions --ai && papz-mobile shot -o /tmp/verify.webp --ai && papz-mobile audit --ai
 ```

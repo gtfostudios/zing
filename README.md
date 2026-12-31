@@ -2,7 +2,7 @@
 
 A fast, zero-dependency Rust CLI and skill pack built to work alongside Antigravity (and any other AI coding agent), adding local code intelligence, parallel check folding, and static audits that cut wasted turns and token spend before prompts ever reach the LLM.
 
-`zing` compiles to a single 1.2 MB native binary with zero external crates (`[dependencies]` is empty), runs most commands in 2 to 13 ms using 12 to 15 MiB of RAM, and ships 20 audited engineering skills plus native Antigravity plugin awareness.
+`zing` compiles to a single 1.2 MB native binary with zero external crates (`[dependencies]` is empty), runs most commands in 2 to 13 ms using 12 to 15 MiB of RAM, and ships 21 audited engineering skills plus native Antigravity plugin awareness.
 
 **Current status:** Pre-1.0 (`v0.1.0`) | **License:** [MIT](LICENSE)
 
