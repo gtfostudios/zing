@@ -28,11 +28,11 @@ Default visual design system for new mobile screens, edits, and app templates. H
 ## 2. Reusable Component Primitives (7 Patterns)
 
 1. **`ZincTopBar` / `ZincCircleIconButton`:** Clean title + muted status subtitle with `8dp` dot; right-aligned `38dp` circular `#1A1A1E` icon buttons (`1dp` `#242428` border) for Settings, Back, Close, or Mode Switch.
-2. **`ZincSectionHeader`:** Calm muted `14sp` label placed directly on `#000000` canvas above a grouped card, with optional right-aligned circular icon or `+ Add` action.
+2. **`ZincSectionHeader`:** Calm muted `15sp` Medium label (`lineHeight 20sp`) placed directly on `#000000` canvas above a grouped card, with optional right-aligned circular icon or `+ Add` action.
 3. **`ZincGroupedCard`:** `20dp` rounded `#121214` surface + `1dp` `#242428` border. Rows inside are separated by `1dp` `#1F1F23` inset dividers (`16dp` horizontal padding). Never nest another card inside.
 4. **`ZincRow` / `ZincValueRow`:** Single-level `>=48dp` touch row with optional `20dp` monochrome icon or `8dp` dot, crisp title + optional 1–2 line muted subtitle, and right-aligned value (`Google Sans Code` for machine tokens; tabular `Google Sans Flex` for counts/timestamps/versions), chevron (`>`), or overflow menu (`⋮`).
 5. **`ZincToggleRow`:** Row title + crisp `#3B82F6` switch (`Color.White` thumb) + optional muted helper copy directly below.
-6. **`ZincQrPairCard`:** Centered `#FFFFFF` rounded (`16dp`) QR frame (`12dp` quiet-zone padding) + centered spaced `#3B82F6` `Google Sans Code` pairing code + equal-width `46dp` non-wrapping secondary/primary action buttons.
+6. **`ZincQrPairCard`:** Centered `#FFFFFF` rounded (`16dp`) QR frame (`12dp` quiet-zone padding) + centered spaced `#3B82F6` `30sp–32sp` Bold `Google Sans Code` pairing code + equal-width `>=48dp` non-wrapping secondary/primary action buttons (`15sp` SemiBold).
 7. **`ZincSettingsScreen`:** Centered `Settings` title + circular `✕` close button, grouped `Security` card, and grouped `Updates & diagnostics` card (`Version`, `Check for updates`, `Copy debug info`, `Open source licenses`).
 
 ## 3. Typography Standard (Offline Bundled Google Sans Pair)
@@ -41,7 +41,17 @@ Default visual design system for new mobile screens, edits, and app templates. H
 - **Tabular numerals (`tnum`) in UI Sans:** Apply `fontFeatureSettings = "tnum"` (Compose) / `FontFeature.tabularFigures()` (Flutter) in `Google Sans Flex` for timestamps (`9h ago`), counts (`14/29 tasks`, `30 sealed keys`), and version subtitles (`v1.6.0 · Up to date`). Do **not** overuse monospace on human-readable timestamps, counts, or version strings.
 - **Bundled wiring:** Ship `.ttf` assets offline (`res/font/` on Android; `assets/fonts/` + `pubspec.yaml` on Flutter) and wire `ZincTypography` into `MaterialTheme` (Compose `FontVariation.Settings` on API 26+) or `ThemeData` (Flutter `FontVariation`).
 - **Hard ban:** Never use raw `FontFamily.Default` or `FontFamily.Monospace` (`Roboto` / `Droid Sans Mono`) in Mobile Dark Zinc Compose or Flutter apps.
+- **14sp Readable Minimum Floor:** Every readable text element — subtitles, metadata, timestamps, task counts, status pills, filter chips, captions, and `Google Sans Code` machine tokens — MUST be `>=14sp`. Strictly ban `11sp`, `12sp`, and `13sp` body, metadata, caption, pill, or code text (only bottom navigation bar labels may drop to `13sp` if `14sp` clips horizontally on narrow screens).
+- **Canonical lifted Mobile Dark Zinc type scale:**
+  - Screen title: `28sp–30sp` Bold (`lineHeight 34–36sp`)
+  - Sheet / modal title: `22sp–24sp` SemiBold (`lineHeight 28–30sp`)
+  - Card / row title: `17sp` SemiBold/Medium (`lineHeight 23–24sp`)
+  - Body prose: `15sp–16sp` Regular (`lineHeight 22–23sp`)
+  - Action buttons (CTAs): `15sp` SemiBold (`maxLines = 1`, `softWrap = false`, height `>=48dp`)
+  - Section headers (`Operations`, `Hosts`, `Security`): `15sp` Medium (`lineHeight 20sp`)
+  - Metadata / subtitles / timestamps / pills / captions / `Google Sans Code` tokens: **`14sp` minimum** (`lineHeight 19–20sp`)
+  - Display code (6-digit pairing code, vault countdown): `30sp–32sp` Bold `Google Sans Code`
 
 ## 4. Ergonomics & System Bars
-- **Action buttons:** `>=46dp` height, `12dp` corner radius, `maxLines = 1`, `softWrap = false` — button labels never wrap onto two lines.
+- **Action buttons:** `>=48dp` height, `15sp` SemiBold, `12dp` corner radius, `maxLines = 1`, `softWrap = false` — button labels never wrap onto two lines.
 - **Edge-to-edge:** Call `enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(TRANSPARENT), navigationBarStyle = SystemBarStyle.dark(TRANSPARENT))` so system bars blend seamlessly into `#000000`.
