@@ -55,3 +55,14 @@ Default visual design system for new mobile screens, edits, and app templates. H
 ## 4. Ergonomics & System Bars
 - **Action buttons:** `>=48dp` height, `15sp` SemiBold, `12dp` corner radius, `maxLines = 1`, `softWrap = false` — button labels never wrap onto two lines.
 - **Edge-to-edge:** Call `enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(TRANSPARENT), navigationBarStyle = SystemBarStyle.dark(TRANSPARENT))` so system bars blend seamlessly into `#000000`.
+
+## 5. Vertical Density & Comfortable Compact Rhythm
+
+Keep screens information-dense yet effortless to scan and tap — preserve the `14sp` readable minimum floor while trimming Material 3's vertical bloat via shared spacing tokens (`ZincSpacing`).
+
+- **Chrome & Navigation:** `48–52dp` compact top bars; `64dp` bottom `NavigationBar` (never Material 3's bloated `80dp` default); `12–16dp` screen horizontal margins.
+- **Section Rhythm:** `12–14dp` vertical gap between sections; `6dp` gap from `ZincSectionHeader` to its card (never `12–16dp`); compact `32–36dp` section headers with inline trailing actions.
+- **Card & Row Density:** `14dp` horizontal / `10dp` vertical padding inside grouped cards; interactive 2-line rows `>=48dp` (`10dp` vertical pad, `2dp` title-to-subtitle gap), compact single-line rows `44–48dp`, and **data-table rows `38–40dp`** (`8dp` vertical cell pad, `14sp` single-line `Google Sans Code`, full-width tappable rows; `36dp` table header).
+- **KPI / Metric Grids (`ZincMetricGrid`):** Pack read-only metrics into **3-column (or compact 2-column) grids** (`14sp` muted label, `2dp` gap, `16sp` SemiBold tabular value, `8–10dp` vertical cell pad, `~50dp` row height — ban giant `75–85dp` stacked metric rows).
+- **Inline Actions over Full-Width Slabs:** Place secondary/maintenance actions (Refresh, Checkpoint, Filter) as compact trailing icon or pill actions on `ZincSectionHeader` rather than full-width `48dp` filled CTA slabs interrupting vertical flow. Reserve full-width `48dp` primary buttons for modal submits and empty-state CTAs.
+- **Progressive Disclosure & Deduplication:** Never clutter rows or top bars with stacked security/mode badges (`SAFE`, `TLS 1.3`, `Open-Trust`); consolidate into a single interactive semantic **Shield icon** (`ZincSecurityShieldButton`) that opens a breakdown modal. Hide LAN/service Discovery sections completely when all discovered entries already match Saved items (surface live online dot + latency directly on the Saved card).
