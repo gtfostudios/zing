@@ -198,6 +198,8 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
         .arg("-C")
         .arg(dir)
         .args(args)
+        // Read-only: avoids .git/index.lock contention with concurrent agents running git commit
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .ok()?;
     if output.status.success() {
@@ -211,15 +213,47 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
-/// Parse `git status --porcelain=v2 --branch` into `(branch, total_dirty, grouped_top_counts)`.
-fn parse_porcelain_v2(raw: &str) -> (String, usize, Vec<(String, usize)>) {
+struct PorcelainSummary {
+    branch: String,
+    oid_initial: bool,
+    has_upstream: bool,
+    ahead: usize,
+    behind: usize,
+    total_dirty: usize,
+    counts: Vec<(String, usize)>,
+}
+
+/// Parse `git status --porcelain=v2 --branch` into branch sync + dirty counts.
+fn parse_porcelain_v2_full(raw: &str) -> PorcelainSummary {
     let mut branch = String::new();
+    let mut oid_initial = false;
+    let mut has_upstream = false;
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
     let mut total_dirty = 0usize;
     let mut by_top: BTreeMap<String, usize> = BTreeMap::new();
 
     for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.oid ") {
+            oid_initial = rest.trim() == "(initial)";
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("# branch.head ") {
             branch = rest.trim().to_string();
+            continue;
+        }
+        if line.starts_with("# branch.upstream ") {
+            has_upstream = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            for tok in rest.split_whitespace() {
+                if let Some(a) = tok.strip_prefix('+') {
+                    ahead = a.parse().unwrap_or(0);
+                } else if let Some(b) = tok.strip_prefix('-') {
+                    behind = b.parse().unwrap_or(0);
+                }
+            }
             continue;
         }
         if line.starts_with('#') || line.trim().is_empty() {
@@ -252,32 +286,76 @@ fn parse_porcelain_v2(raw: &str) -> (String, usize, Vec<(String, usize)>) {
     }
     let mut counts: Vec<(String, usize)> = by_top.into_iter().collect();
     counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    (branch, total_dirty, counts)
+    PorcelainSummary {
+        branch,
+        oid_initial,
+        has_upstream,
+        ahead,
+        behind,
+        total_dirty,
+        counts,
+    }
 }
 
-/// Break-even micro-pulse for `SessionStart`: 0 tokens when clean or non-git; 1-line summary when dirty.
+#[cfg(test)]
+fn parse_porcelain_v2(raw: &str) -> (String, usize, Vec<(String, usize)>) {
+    let s = parse_porcelain_v2_full(raw);
+    (s.branch, s.total_dirty, s.counts)
+}
+
+fn format_sync_tag(s: &PorcelainSummary) -> Option<String> {
+    let mut parts = Vec::new();
+    if s.ahead > 0 {
+        parts.push(format!("+{}", s.ahead));
+    }
+    if s.behind > 0 {
+        parts.push(format!("-{}", s.behind));
+    }
+    if !s.has_upstream && !s.oid_initial && s.branch != "(detached)" {
+        parts.push("no-upstream".to_string());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+/// Break-even micro-pulse for `SessionStart`: 0 tokens when clean+synced or non-git; 1-line summary otherwise.
 pub(crate) fn build_hook_micro_pulse(dir: &Path) -> String {
     let Some(status_raw) = run_git(dir, &["status", "--porcelain=v2", "--branch"]) else {
         return String::new();
     };
-    let (branch, dirty_count, counts) = parse_porcelain_v2(&status_raw);
-    if dirty_count == 0 {
+    let s = parse_porcelain_v2_full(&status_raw);
+    let sync_tag = format_sync_tag(&s);
+    if s.total_dirty == 0 && sync_tag.is_none() {
         return String::new();
     }
-    let summary: Vec<String> = counts
-        .iter()
-        .take(4)
-        .map(|(k, v)| format!("{k}:{v}"))
-        .collect();
-    let extra = if counts.len() > 4 {
-        format!(" +{}", counts.len() - 4)
-    } else {
-        String::new()
+    let mut segments = Vec::new();
+    let head = match sync_tag {
+        Some(tag) => format!("{} ({tag})", s.branch),
+        None => s.branch.clone(),
     };
-    format!(
-        "[zing snap] {branch} | {dirty_count} dirty: {}{extra}",
-        summary.join(", ")
-    )
+    segments.push(head);
+    if s.total_dirty > 0 {
+        let summary: Vec<String> = s
+            .counts
+            .iter()
+            .take(4)
+            .map(|(k, v)| format!("{k}:{v}"))
+            .collect();
+        let extra = if s.counts.len() > 4 {
+            format!(" +{}", s.counts.len() - 4)
+        } else {
+            String::new()
+        };
+        segments.push(format!(
+            "{} dirty: {}{extra}",
+            s.total_dirty,
+            summary.join(", ")
+        ));
+    }
+    format!("[zing snap] {}", segments.join(" | "))
 }
 
 fn build_ai_snapshot(dir: &Path, top: Option<usize>) -> String {
@@ -379,22 +457,28 @@ fn build_snapshot(dir: &Path, max_bytes: usize) -> String {
     });
 
     if let Some(status_raw) = status_opt {
-        let (branch, dirty_count, counts) = parse_porcelain_v2(&status_raw);
-        if dirty_count == 0 {
-            out.push_str(&format!("Git: {branch} (clean)\n"));
+        let s = parse_porcelain_v2_full(&status_raw);
+        let head = match format_sync_tag(&s) {
+            Some(tag) => format!("{} [{tag}]", s.branch),
+            None => s.branch.clone(),
+        };
+        if s.total_dirty == 0 {
+            out.push_str(&format!("Git: {head} (clean)\n"));
         } else {
-            let summary: Vec<String> = counts
+            let summary: Vec<String> = s
+                .counts
                 .iter()
                 .take(6)
                 .map(|(k, v)| format!("{k}:{v}"))
                 .collect();
-            let extra = if counts.len() > 6 {
-                format!(" +{} more", counts.len() - 6)
+            let extra = if s.counts.len() > 6 {
+                format!(" +{} more", s.counts.len() - 6)
             } else {
                 String::new()
             };
             out.push_str(&format!(
-                "Git: {branch} ({dirty_count} changed: {}{extra})\n",
+                "Git: {head} ({} changed: {}{extra})\n",
+                s.total_dirty,
                 summary.join(", ")
             ));
         }
@@ -459,6 +543,285 @@ fn build_snapshot(dir: &Path, max_bytes: usize) -> String {
     }
 
     out
+}
+
+/// Read-only multi-repo git hygiene scan (`zing repos`).
+pub fn run_repos(args: &[String]) -> ExitCode {
+    let ai_early = ai::has_ai_flag(args);
+    let mut as_ai = false;
+    let mut show_all = false;
+    let mut top: Option<usize> = None;
+    let mut dir_arg: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ai" => as_ai = true,
+            "--all" => show_all = true,
+            "--top" => {
+                i += 1;
+                match ai::parse_top(args.get(i)) {
+                    Ok(v) => top = Some(v),
+                    Err(msg) => {
+                        if ai_early {
+                            ai::eprint_err("repos", msg, None);
+                        } else {
+                            eprintln!("zing repos: {msg}");
+                        }
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "-h" | "--help" => {
+                eprintln!("Usage: zing repos [--all] [--ai] [--top <N>] [parent_dir]");
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                let msg = format!("unknown option '{other}'");
+                if ai_early {
+                    ai::eprint_err("repos", &msg, None);
+                } else {
+                    eprintln!("zing repos: {msg}");
+                }
+                return ExitCode::from(2);
+            }
+            other => dir_arg = Some(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let parent = dir_arg
+        .map(PathBuf::from)
+        .or_else(|| env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let mut git_dirs: Vec<PathBuf> = match fs::read_dir(&parent) {
+        Ok(rd) => rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.is_dir() && p.join(".git").exists() {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        Err(err) => {
+            let msg = format!("cannot read '{}': {err}", parent.display());
+            if ai_early {
+                ai::eprint_err("repos", &msg, None);
+            } else {
+                eprintln!("zing repos: {msg}");
+            }
+            return ExitCode::from(1);
+        }
+    };
+    git_dirs.sort();
+
+    let rows = scan_repos_parallel(&git_dirs);
+    let total_scanned = rows.len();
+    let dirty_repos = rows.iter().filter(|r| r.dirty > 0).count();
+    let ahead_repos = rows.iter().filter(|r| r.ahead > 0).count();
+    let no_up_repos = rows.iter().filter(|r| r.no_upstream).count();
+    let no_remote_repos = rows.iter().filter(|r| r.remote_kind == "no-remote").count();
+
+    let filtered: Vec<&RepoStatusRow> = rows
+        .iter()
+        .filter(|r| {
+            show_all
+                || r.dirty > 0
+                || r.ahead > 0
+                || r.behind > 0
+                || r.no_upstream
+                || r.remote_kind == "no-remote"
+        })
+        .collect();
+
+    if as_ai {
+        let shown = ai::effective_limit(top, ai::DEFAULT_TOP, filtered.len());
+        let mut out = String::new();
+        ai::write_header(
+            &mut out,
+            "repos",
+            &[
+                ("scanned", total_scanned.to_string()),
+                ("flagged", filtered.len().to_string()),
+                ("dirty", dirty_repos.to_string()),
+                ("ahead", ahead_repos.to_string()),
+                ("no_upstream", no_up_repos.to_string()),
+                ("no_remote", no_remote_repos.to_string()),
+            ],
+        );
+        if !filtered.is_empty() {
+            ai::write_section(
+                &mut out,
+                "repos",
+                shown,
+                filtered.len(),
+                None,
+                &[
+                    "repo", "branch", "dirty", "ahead", "behind", "upstream", "remote",
+                ],
+            );
+            for r in filtered.iter().take(shown) {
+                let up = if r.no_upstream { "no" } else { "yes" };
+                let dirty_s = r.dirty.to_string();
+                let ahead_s = r.ahead.to_string();
+                let behind_s = r.behind.to_string();
+                ai::write_row(
+                    &mut out,
+                    &[
+                        (&r.name, 40),
+                        (&r.branch, 32),
+                        (&dirty_s, 0),
+                        (&ahead_s, 0),
+                        (&behind_s, 0),
+                        (up, 0),
+                        (r.remote_kind, 0),
+                    ],
+                );
+            }
+            ai::write_omitted(
+                &mut out,
+                filtered.len().saturating_sub(shown),
+                &format!("--top {}", filtered.len()),
+            );
+        }
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
+
+    if filtered.is_empty() {
+        println!("{total_scanned} repos clean and synced.");
+        return ExitCode::SUCCESS;
+    }
+    let shown = top.unwrap_or(filtered.len()).min(filtered.len());
+    println!(
+        "{total_scanned} scanned | {} flagged (dirty:{dirty_repos} ahead:{ahead_repos} no-upstream:{no_up_repos} no-remote:{no_remote_repos})",
+        filtered.len()
+    );
+    for r in filtered.iter().take(shown) {
+        let mut flags = Vec::new();
+        if r.dirty > 0 {
+            flags.push(format!("dirty={}", r.dirty));
+        }
+        if r.ahead > 0 {
+            flags.push(format!("+{}", r.ahead));
+        }
+        if r.behind > 0 {
+            flags.push(format!("-{}", r.behind));
+        }
+        if r.no_upstream {
+            flags.push("no-upstream".to_string());
+        }
+        if r.remote_kind == "no-remote" {
+            flags.push("no-remote".to_string());
+        }
+        println!(
+            "  {:<28} [{:<22}] {:<10} {}",
+            r.name,
+            r.branch,
+            r.remote_kind,
+            flags.join(" ")
+        );
+    }
+    if filtered.len() > shown {
+        println!(
+            "  ... {} more (--top {})",
+            filtered.len() - shown,
+            filtered.len()
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+struct RepoStatusRow {
+    name: String,
+    branch: String,
+    dirty: usize,
+    ahead: usize,
+    behind: usize,
+    no_upstream: bool,
+    remote_kind: &'static str,
+}
+
+fn classify_remote_url(url: &str) -> &'static str {
+    let u = url.trim();
+    if u.is_empty() {
+        "no-remote"
+    } else if u.contains("github.com") {
+        "github"
+    } else if u.starts_with("ssh://")
+        || u.starts_with("git@")
+        || u.starts_with("file://")
+        || u.starts_with('/')
+    {
+        "ssh-or-local"
+    } else {
+        "remote"
+    }
+}
+
+fn probe_single_repo(path: &Path) -> RepoStatusRow {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo")
+        .to_string();
+    let status_raw = run_git(path, &["status", "--porcelain=v2", "--branch"]).unwrap_or_default();
+    let s = parse_porcelain_v2_full(&status_raw);
+    let remote_url = run_git(path, &["remote", "get-url", "origin"])
+        .or_else(|| {
+            let first = run_git(path, &["remote"])?
+                .lines()
+                .next()?
+                .trim()
+                .to_string();
+            if first.is_empty() {
+                None
+            } else {
+                run_git(path, &["remote", "get-url", &first])
+            }
+        })
+        .unwrap_or_default();
+    let no_upstream = !s.has_upstream && !s.oid_initial && s.branch != "(detached)";
+    RepoStatusRow {
+        name,
+        branch: s.branch,
+        dirty: s.total_dirty,
+        ahead: s.ahead,
+        behind: s.behind,
+        no_upstream,
+        remote_kind: classify_remote_url(&remote_url),
+    }
+}
+
+fn scan_repos_parallel(dirs: &[PathBuf]) -> Vec<RepoStatusRow> {
+    if dirs.is_empty() {
+        return Vec::new();
+    }
+    let chunk_size = dirs.len().div_ceil(8).max(1);
+    let mut rows = Vec::with_capacity(dirs.len());
+    thread::scope(|scope| {
+        let handles: Vec<_> = dirs
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|p| probe_single_repo(p))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(mut part) = h.join() {
+                rows.append(&mut part);
+            }
+        }
+    });
+    rows
 }
 
 pub(crate) fn json_escape(s: &str) -> String {
@@ -558,5 +921,31 @@ mod tests {
         assert!(dirty.contains("> omitted=1 next=\"--top 2\"\n"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hook_micro_pulse_reports_ahead_behind_and_no_upstream() {
+        let ahead_raw = "# branch.oid abc123\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +3 -1\n";
+        let s = parse_porcelain_v2_full(ahead_raw);
+        assert_eq!(s.ahead, 3);
+        assert_eq!(s.behind, 1);
+        assert!(s.has_upstream);
+        assert_eq!(format_sync_tag(&s).as_deref(), Some("+3 -1"));
+
+        let no_up_raw = "# branch.oid abc123\n# branch.head feat/demo\n";
+        let s2 = parse_porcelain_v2_full(no_up_raw);
+        assert!(!s2.has_upstream);
+        assert!(!s2.oid_initial);
+        assert_eq!(format_sync_tag(&s2).as_deref(), Some("no-upstream"));
+
+        assert_eq!(classify_remote_url(""), "no-remote");
+        assert_eq!(
+            classify_remote_url("https://github.com/org/repo.git"),
+            "github"
+        );
+        assert_eq!(
+            classify_remote_url("ssh://user@host/srv/git/repo.git"),
+            "ssh-or-local"
+        );
     }
 }

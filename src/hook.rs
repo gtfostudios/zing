@@ -1229,24 +1229,47 @@ fn handle_stop(stdin_bytes: &[u8]) -> String {
         return "{}".to_string();
     }
 
-    // 4. Query git read-only per repo for only the paths this conversation touched
+    // 4. Query git read-only per repo for only the paths this conversation touched, plus unpushed commits
     let mut dirty_groups: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let mut ahead_groups: Vec<(PathBuf, String, usize)> = Vec::new();
     for (root, rels) in &repo_groups {
         let dirty = git_dirty_subset(root, rels);
         if !dirty.is_empty() {
             dirty_groups.push((root.clone(), dirty));
         }
+        if let Some((branch, ahead)) = git_ahead_count(root) {
+            if ahead > 0 {
+                ahead_groups.push((root.clone(), branch, ahead));
+            }
+        }
     }
-    if dirty_groups.is_empty() {
+    if dirty_groups.is_empty() && ahead_groups.is_empty() {
         return "{}".to_string();
     }
 
-    // 5. Emit a single concise continuation nudge listing only this conversation's dirty paths
+    // 5. Emit a single concise continuation nudge listing only this conversation's dirty paths / ahead commits
     let cwd_path = get_str(&fields, "cwd").map(Path::new);
-    let summary = format_dirty_summary(&dirty_groups, cwd_path);
-    let reason = format!(
-        "Uncommitted changes remain in files you edited ({summary}). Verify, run secret scan, and commit ONLY these paths (`git add -- <paths> && git commit -m ...`), or briefly explain why they must stay uncommitted."
-    );
+    let mut notes = Vec::new();
+    if !dirty_groups.is_empty() {
+        let summary = format_dirty_summary(&dirty_groups, cwd_path);
+        notes.push(format!(
+            "Uncommitted changes remain in files you edited ({summary}). Verify, run secret scan, and commit ONLY these paths (`git add -- <paths> && git commit -m ...`), or briefly explain why they must stay uncommitted."
+        ));
+    }
+    if !ahead_groups.is_empty() {
+        let items: Vec<String> = ahead_groups
+            .iter()
+            .map(|(root, branch, n)| {
+                let name = root.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
+                format!("{name}: {branch} +{n}")
+            })
+            .collect();
+        notes.push(format!(
+            "Unpushed commits remain in repos you edited ({}). Push if permitted by repo policy, or briefly explain why they stay local.",
+            items.join("; ")
+        ));
+    }
+    let reason = notes.join(" ");
     format!(
         "{{\"decision\":\"continue\",\"reason\":\"{}\"}}",
         json_escape(&reason)
@@ -1282,6 +1305,36 @@ fn find_git_root(path: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Returns `(branch, ahead)` when the current branch tracks an upstream and has unpushed commits.
+fn git_ahead_count(repo_root: &Path) -> Option<(String, usize)> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["status", "--porcelain=v2", "--branch"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut branch = "HEAD".to_string();
+    let mut ahead = 0usize;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.head ") {
+            branch = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            for tok in rest.split_whitespace() {
+                if let Some(a) = tok.strip_prefix('+') {
+                    ahead = a.parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+    Some((branch, ahead))
 }
 
 /// Returns the subset of `rel_paths` that are currently modified, staged, deleted, or untracked.

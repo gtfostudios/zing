@@ -76,6 +76,7 @@ USAGE:
   zing kb <index|search|tags|peek|get|refs|stale|status|harvest> [--builtin] [--config <file>] [--ai] [--top <N>] [args...]
   zing libs <list|search|show|blueprint|sync|vendor|drift|check> [--config <file>] [--ai] [--top <N>] [args...]
   zing snap [--hook] [--full] [--max-bytes <N>] [--ai] [--top <N>] [dir]
+  zing repos [--all] [--ai] [--top <N>] [parent_dir]
   zing statusline [--stack | --title] [--no-color] [--no-git]
   zing hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>
   zing tools [--check] [--ai] [--top <N>]
@@ -103,6 +104,7 @@ SUBCOMMANDS:
   kb            Token-lean Markdown knowledge-base index (pluggable backend_cmd, BM25, 0-tok harvest)
   libs          Library registry, mentor cards, stack blueprints, vendoring, drift & leak/hygiene checks
   snap          Print workspace/git snapshot (--hook emits 0-token micro-pulse when clean)
+  repos         Parallel scan of sibling git repos (dirty, ahead/behind, no-upstream, no-remote)
   statusline    Sub-2ms Antigravity CLI statusLine/title renderer (quota_bucket + ctx + git)
   hook          Sub-2ms Antigravity lifecycle hooks (session-start, pre-invocation, pre-tool-use, post-tool-use, stop)
   tools         List built-in companion CLIs and user tools.toml entries (--check checks releases)
@@ -268,6 +270,16 @@ fn main() -> ExitCode {
             #[cfg(not(feature = "core"))]
             {
                 feature_disabled("snap", "core")
+            }
+        }
+        "repos" => {
+            #[cfg(feature = "core")]
+            {
+                snap::run_repos(&args[1..])
+            }
+            #[cfg(not(feature = "core"))]
+            {
+                feature_disabled("repos", "core")
             }
         }
         "statusline" | "status-line" => {
