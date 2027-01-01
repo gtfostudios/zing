@@ -32,7 +32,6 @@ const BUILTIN_AGY_SKILLS: &[&str] = &[
     "mcp-app-development",
     "memory",
     "migrate-agent-settings",
-    "migrate-workflows",
     "native-swarm",
     "native_swarm",
     "native_swarm_coordination",
