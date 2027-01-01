@@ -186,7 +186,7 @@ All 20 skills under [skills/](skills) pass `zing skill-audit --strict --telegrap
 - **Core:** `zing`, `code-auditor`, `effort-routing`, `env-auditor`, `skill-architect`
 - **Backend:** `rust-standards`, `php-standards`, `python-standards`, `go-standards`, `cpp-standards`, `sql-database-standards`
 - **Web and Server:** `web-bun-standards`, `typescript-react-standards`, `linux-web-hardening`, `shell-systemd-standards`
-- **Mobile:** `flutter-dart-standards`, `android-kotlin-standards`, `android-tv-standards`, `android-auto-standards`, `swift-apple-standards`
+- **Mobile:** `android-kotlin-standards`, `android-tv-standards`, `android-auto-standards`, `flutter-dart-standards`, `swift-apple-standards`
 
 ---
 

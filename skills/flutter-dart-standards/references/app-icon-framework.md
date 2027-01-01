@@ -1,6 +1,6 @@
 # Mobile App Icon & Logo Framework (Android, Auto, TV, Play Store & iOS)
 
-Canonical launcher icon, themed icon, banner, and store artwork standard for Flutter and native Android mobile apps. Generate rich bespoke artwork from a transparent RGBA foreground master (e.g. Nano Banana 3 cutout pipeline) and pack every density deterministically.
+Canonical launcher icon, themed icon, banner, and store artwork standard for native Android and opt-in Flutter mobile apps. Generate rich bespoke artwork from a transparent RGBA foreground master (e.g. Nano Banana 3 cutout pipeline) and pack every density deterministically.
 
 ## 1. Core Mandate & Forbidden Placeholders
 
