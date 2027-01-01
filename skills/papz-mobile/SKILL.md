@@ -38,14 +38,22 @@ papz-mobile audit --ai
 2. **Use ref-based interactions**: Prefer `papz-mobile tap e11 --ai` and `papz-mobile type --ref e19 "text" --ai` over brittle pixel coordinates.
 3. **Reconnect wireless dev phones fast**: Run `papz-mobile companion-status --connect --ai` or `papz-mobile discover --connect --ai` when Wireless ADB port rotates after reboot.
 
-## 3. Hard Guardrails (`ALWAYS / NEVER`)
+## 3. Multi-Agent Clearing House (Parallel Phone Sharing)
+
+- **Transparent auto-check-in**: CLI & MCP automatically broker device slots over a local Unix socket (auto-started on demand) or remote LAN TLS (`--broker tls://host:port --broker-pin <sha256> --broker-token <tok>` / `PAPZ_MOBILE_BROKER*`).
+- **Isolate parallel apps with `--package`**: Always pass `--package <app_id>` on UI/snapshot/screenshot/audit/batch/test calls so different apps run **concurrently** on isolated Virtual Displays (`max_virtual_displays=3` per phone). Same-package runs & global mutations (`qa-matrix`, `voice`, `location`, `install`, `--display 0`, `--exclusive`) serialize FIFO with anti-starvation aging.
+- **Minimize lock hold time**: Prefer atomic `batch`/`test` calls over chatty step loops. For multi-turn sticky flows, claim once with `papz-mobile ch claim --package <pkg> --ai`, pass `--lease <id>` (`PAPZ_MOBILE_LEASE`), then `papz-mobile ch release <id>` (or MCP `mobile_clearinghouse` under `--caps device`).
+- **Inspect live queue**: Run `papz-mobile ch status --ai` / `papz-mobile ch queue --ai` or open live Watch UI (`/api/clearinghouse`).
+
+## 4. Hard Guardrails (`ALWAYS / NEVER`)
 
 - **ALWAYS** pass `--ai` for token-lean single-line output (`@papz-mobile ...`, `#table[shown/total]`).
 - **ALWAYS** respect `--read-only`, `--require-lease`, and device Kill Switch (`HTTP 423 Locked`); never bypass active policy gates.
+- **NEVER** pass `--no-broker` or destroy sibling sessions' virtual displays unless explicitly instructed.
 - **NEVER** target everyday personal phones in Dev Target Mode; restrict automation to dedicated dev phones or emulators.
 - **NEVER** write screenshots into git-tracked repo folders; use `/tmp/` or scratch directories.
 
-## 4. Verification Gate
+## 5. Verification Gate
 ```bash
 papz-mobile doctor --ai && papz-mobile audit --ai
 ```
