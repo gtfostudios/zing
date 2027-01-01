@@ -7,14 +7,14 @@ description: >-
 
 # `android-kotlin-standards` — Default Android (Jetpack Compose, Kotlin & Rust JNI)
 
-**BLUF**: Default Android stack is **Jetpack Compose + Kotlin + Rust JNI** (panic-guarded JSON-envelope JNI on `Dispatchers.IO` w/ cancellation forwarding, Android 15+ 16KB ELF alignment), **Mobile Dark Zinc** (**Section 5 Comfortable Compact**), monochrome Adaptive Icons, `StateFlow`, cached Gradle KTS, and verified signing. Use `flutter-dart-standards` ONLY for opt-in cross-platform UI (iOS/Web/Desktop).
+**BLUF**: Default Android stack is **Jetpack Compose + Kotlin + Rust JNI** (thin `jni` JSON-envelope + `ByteArray` bridge on `Dispatchers.IO`, Android 15/16/17 16KB ELF alignment), **Mobile Dark Zinc** (**Section 5 Comfortable Compact**), monochrome Adaptive Icons, `StateFlow`, cached Gradle KTS, verified signing. Use `flutter-dart-standards` ONLY for opt-in cross-platform UI (iOS/Web/Desktop).
 
 ## 1. Architecture, UI & Gesture Matrix (`IF / THEN`)
 
 | Concern | Required Android Standard | Forbidden |
 | :--- | :--- | :--- |
 | Default stack | **Jetpack Compose + Kotlin + Rust JNI** (phones, tablets, TV, Auto); `flutter-dart-standards` only for opt-in iOS/Web/Desktop UI | Defaulting Android apps to Flutter; duplicating Rust core logic in Kotlin |
-| Rust JNI (`jniLibs`) | Singleton `.so` load; panic-guarded JSON-envelope JNI on `Dispatchers.IO` + coroutine cancellation forwarding; 16KB ELF (`-C link-arg=-Wl,-z,max-page-size=16384`) for `arm64-v8a`/`armeabi-v7a`/`x86_64` | Native panics crossing JNI; Main-thread JNI; 4KB-only `.so` failing 16KB checks |
+| Rust JNI (`jniLibs`) | Singleton `.so`; thin `jni` crate `invoke(op, json)` + raw `ByteArray` `invokeBytes(op, bytes)`, single `std::panic::catch_unwind` barrier, Kotlin `GtfoRustBridge` strictly on `Dispatchers.IO` + cancel forwarding; Android 15/16/17 Play 16KB ELF (`-C link-arg=-Wl,-z,max-page-size=16384`) for `arm64-v8a`/`armeabi-v7a`/`x86_64` | Native panics crossing JNI; Main-thread JNI; 4KB-only `.so` failing 16KB checks |
 | UI & state | Stateless `@Composable` hoisting `onAction`; `collectAsStateWithLifecycle()` on `StateFlow`; `LazyColumn` `key = { it.id }` + `contentType` | Passing `ViewModel`/`Context` into leaf composables; `GlobalScope`; unkeyed lists |
 | Visual system | **Mobile Dark Zinc** OLED ([references/mobile-dark-zinc-ui.md](references/mobile-dark-zinc-ui.md)): `#000000` canvas, `#121214` `20dp` cards, `#2563EB` primary/switches, `>=46dp` single-line CTAs, **Section 5 Comfortable Compact Density** | Nested cards; drop shadows; blue-slate tints; brown/yellow/amber; wrapping CTAs; `80dp` nav; stacked badges |
 | App Icons | Adaptive Icon (`mipmap-anydpi-v26/ic_launcher{,_round}.xml` + `<monochrome>`) + transparent fg (Nano Banana 3 cutout, `66–72dp` safe circle) + full-bleed bg + legacy/Play/Auto/TV ([references/app-icon-framework.md](references/app-icon-framework.md)) | `ic_launcher_vector.xml` placeholders; legacy PNGs without Adaptive XML |
@@ -31,7 +31,7 @@ description: >-
 ## 3. Verification Gate
 ```bash
 ./gradlew assembleDebug lintDebug testDebugUnitTest --build-cache
-# 16KB ELF check (LOAD Align 0x4000): readelf -l app/src/main/jniLibs/arm64-v8a/lib*.so | grep -E "LOAD|Align"
+# 16KB ELF (Play 15/16/17): papz-mobile apk-audit <apk> --ai && readelf -l app/src/main/jniLibs/arm64-v8a/lib*.so | grep -E "LOAD|Align"
 # Icons: verify @mipmap/ic_launcher{,_round} in AndroidManifest.xml + <monochrome> in mipmap-anydpi-v26/
 # Device (`papz-mobile`): papz-mobile install <apk> --grant-permissions --ai && papz-mobile shot -o /tmp/verify.webp --ai && papz-mobile audit --ai
 ```

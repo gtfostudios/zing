@@ -34,5 +34,5 @@ flutter analyze && flutter test
 # Rust: cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 # Dart: dart analyze --fatal-infos && dart test
 # Icons: verify @mipmap/ic_launcher{,_round} in AndroidManifest.xml + <monochrome> in mipmap-anydpi-v26/
-# Device (`papz-mobile`): papz-mobile flutter-tree --ai && papz-mobile shot -o /tmp/verify.webp --ai && papz-mobile audit --ai
+# Device (`papz-mobile`): papz-mobile apk-audit <apk> --ai && papz-mobile flutter-tree --ai && papz-mobile shot -o /tmp/verify.webp --ai && papz-mobile audit --ai
 ```
